@@ -41,6 +41,15 @@ const (
 	// scaled to the same speed in time.
 	bgRate       = 0.05
 	bgRateMoving = 0.01
+	// A cell that keeps differing is part of the scene, not motion: the
+	// camera's own clock overlay, a screen, leaves in the wind. cellActRate
+	// sets how fast each cell's share of differing pictures is followed
+	// (about 15 s), and above noisyCell the cell is left out.
+	cellActRate = 0.013
+	noisyCell   = 0.5
+	// For this long after the analyzer starts it only learns the scene
+	// (background and noisy cells) and reports nothing.
+	motionWarmup = 15 * time.Second
 )
 
 // sensitivity sets what counts as motion.
@@ -102,8 +111,10 @@ type detector struct {
 	sens    sensitivity
 	confirm int // pictures in a row with motion that start an event
 
-	bg     []float32
-	lastAt time.Time // time of the previous picture
+	bg      []float32
+	cellAct [gridW * gridH]float32 // how often each cell differed lately, 0..1
+	firstAt time.Time              // time of the first picture
+	lastAt  time.Time              // time of the previous picture
 
 	run      int // pictures in a row with motion
 	runStart time.Time
@@ -129,6 +140,7 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 	dt := t.Sub(d.lastAt)
 	d.lastAt = t
 	if d.bg == nil {
+		d.firstAt = t
 		d.bg = make([]float32, len(f))
 		for i, v := range f {
 			d.bg[i] = float32(v)
@@ -154,19 +166,37 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 		}
 	}
 	need := d.sens.cellFrac * float64(motionW/gridW*motionH/gridH)
+	act := rateFor(cellActRate, dt)
+	all := 0 // differing cells, noisy ones included
 	for c, k := range counts {
-		if float64(k) >= need {
+		on := float64(k) >= need
+		if on {
+			all++
+		}
+		noisy := d.cellAct[c] > noisyCell
+		d.cellAct[c] += (b2f(on) - d.cellAct[c]) * act
+		if on && !noisy {
 			cells.set(c)
 			n++
 		}
 	}
-	if float64(changed) > motionLightFrac*float64(len(f)) || float64(n) > motionLightCell*gridW*gridH {
+	if float64(changed) > motionLightFrac*float64(len(f)) || float64(all) > motionLightCell*gridW*gridH {
 		for i, v := range f { // take the new lighting as the background at once
 			d.bg[i] = float32(v)
 		}
 		return Grid{}, 0
 	}
+	if t.Sub(d.firstAt) < motionWarmup {
+		return Grid{}, 0
+	}
 	return cells, n
+}
+
+func b2f(b bool) float32 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // feed processes one picture of motionW x motionH gray bytes taken at t.

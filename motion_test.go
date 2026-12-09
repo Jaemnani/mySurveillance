@@ -68,7 +68,7 @@ func TestDetectorMotion(t *testing.T) {
 	at := func(n int) time.Time { return t0.Add(time.Duration(n) * frameGap) }
 	var evs []MotionEvent
 	n := 0
-	for ; n < 20; n++ { // still picture: nothing happens
+	for ; n < 100; n++ { // 20 s of still picture, past the warm-up: nothing happens
 		evs = append(evs, d.feed(s.frame(-1, 0), at(n))...)
 	}
 	if len(evs) != 0 {
@@ -112,7 +112,7 @@ func TestDetectorIgnoresGlitchesAndLighting(t *testing.T) {
 	n := 0
 	feed := func(f []byte) []MotionEvent { n++; return d.feed(f, t0.Add(time.Duration(n)*frameGap)) }
 	var evs []MotionEvent
-	for k := 0; k < 10; k++ {
+	for k := 0; k < 100; k++ { // past the warm-up
 		evs = append(evs, feed(s.frame(-1, 0))...)
 	}
 	evs = append(evs, feed(s.frame(60, 60))...) // one picture only: a glitch
@@ -135,11 +135,11 @@ func TestDetectorSplitsLongMotion(t *testing.T) {
 	t0 := time.Now()
 	var evs []MotionEvent
 	for k := 0; k <= int(11*time.Minute/time.Second); k++ { // a picture a second
-		x := -1 // still at first, so the background is learned without the square
-		if k >= 5 {
-			x = 10 + (k%2)*80 // then always moving
+		x, y := -1, 0 // still at first, so the warm-up learns the scene without the square
+		if k >= 20 {  // then always moving, all over the picture
+			x, y = (k*23)%(motionW-20), (k*37)%(motionH-20)
 		}
-		evs = append(evs, d.feed(s.frame(x, 50), t0.Add(time.Duration(k)*time.Second))...)
+		evs = append(evs, d.feed(s.frame(x, y), t0.Add(time.Duration(k)*time.Second))...)
 	}
 	evs = append(evs, d.flush()...)
 	if len(evs) != 4 || evs[1].End.Sub(evs[1].Start) < motionMaxEvent-time.Second ||
@@ -149,25 +149,27 @@ func TestDetectorSplitsLongMotion(t *testing.T) {
 }
 
 // The analyzer ffmpeg must deliver pictures of the expected size that the
-// detector can use.
+// detector can use. It runs in real time (-re) since the detector's warm-up
+// is measured on the clock.
 func TestMotionPipeline(t *testing.T) {
 	ff := testFFmpeg(t)
 	for _, tc := range []struct {
 		name, src string
 		events    bool
 	}{
-		{"still", "color=c=gray:s=640x480:r=10:d=3", false},
-		{"moving", "testsrc2=s=640x480:r=10:d=3", true},
+		{"still", "color=c=gray:s=640x480:r=10:d=17", false},
+		{"moving", "color=c=gray:s=640x480:r=10:d=17[bg];testsrc2=s=160x120:r=10:d=17[fg];[bg][fg]overlay=x='if(gt(t,15.5),t*80-1100,-200)':y=200", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var mu sync.Mutex
 			var evs []MotionEvent
 			w := &motionWorker{spec: motionSpec{Cam: Camera{ID: "c"}, StorageDir: t.TempDir(), FFmpeg: ff},
 				sink: func(ev MotionEvent) { mu.Lock(); evs = append(evs, ev); mu.Unlock() }}
-			frames, err := w.runOnce(context.Background(), motionSource{name: "test", input: []string{"-f", "lavfi", "-i", tc.src}},
+			frames, err := w.runOnce(context.Background(), motionSource{name: "test", input: []string{"-re", "-f", "lavfi", "-i", tc.src}},
 				sensitivities["medium"])
-			if frames < 13 || frames > 17 {
-				t.Fatalf("%d pictures (err %v), want about 15", frames, err)
+			if frames < 80 || frames > 90 {
+				t.Fatalf("%d pictures (err %v), want about 85", frames, err)
 			}
 			if got := len(evs) > 0; got != tc.events {
 				t.Errorf("events %+v, want any: %v", evs, tc.events)
@@ -178,5 +180,37 @@ func TestMotionPipeline(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The camera's clock overlay changes every second in the same spot: it is
+// learned as part of the scene, and someone walking by is still seen.
+func TestDetectorIgnoresClockOverlay(t *testing.T) {
+	s := &scene{rnd: rand.New(rand.NewSource(4)), square: 20}
+	d := newDetector(sensitivities["high"], 2)
+	t0 := time.Now()
+	frame := func(n, x int) []byte {
+		f := s.frame(x, 60)
+		for y := 2; y < 9; y++ { // a digit in the top right corner, changing every second
+			for xx := 142; xx < 150; xx++ {
+				f[y*motionW+xx] = byte(40 + (n/motionFPS)%2*180)
+			}
+		}
+		return f
+	}
+	var evs []MotionEvent
+	n := 0
+	for ; n < 5*60*motionFPS; n++ { // five quiet minutes with the clock running
+		evs = append(evs, d.feed(frame(n, -1), t0.Add(time.Duration(n)*frameGap))...)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("clock overlay reported as motion: %+v", evs)
+	}
+	for k := 0; k < 15; k++ { // someone walks across
+		evs = append(evs, d.feed(frame(n, 10+8*k), t0.Add(time.Duration(n)*frameGap))...)
+		n++
+	}
+	if len(evs) != 1 {
+		t.Fatalf("walking past not seen: %+v", evs)
 	}
 }
