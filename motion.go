@@ -1,0 +1,472 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"math/bits"
+	"os/exec"
+	"reflect"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Motion detection runs one small ffmpeg per camera, separate from the
+// recorder so that analysis can never stall or stop a recording. It decodes
+// the camera's low-resolution substream, shrinks it to a tiny gray picture a
+// few times a second, and compares each picture with a slowly updated
+// background. Where enough pixels differ, something moved.
+const (
+	motionW, motionH = 160, 120
+	gridW, gridH     = 16, 12 // motion is located on this grid of cells
+	motionFPS        = 5
+	motionEndGap     = 5 * time.Second  // an event ends after this long without motion
+	motionMaxEvent   = 10 * time.Minute // longer motion is split into several events
+	motionStall      = 30 * time.Second // restart the analyzer after this long without a picture
+	// Share of the pixels, or of the grid cells, that may change at once before
+	// it counts as a lighting change (lights switched, infrared mode, exposure)
+	// rather than motion.
+	motionLightFrac = 0.6
+	motionLightCell = 0.5
+	// How fast the background follows still pixels, and pixels that differ
+	// (slower, so a slow object is not absorbed at once): the share of the
+	// difference taken per picture at motionFPS. Other picture rates are
+	// scaled to the same speed in time.
+	bgRate       = 0.05
+	bgRateMoving = 0.01
+)
+
+// sensitivity sets what counts as motion.
+type sensitivity struct {
+	pixDiff  int     // a pixel differs when it is this much brighter or darker than the background (0-255)
+	cellFrac float64 // a cell moved when this share of its pixels differ
+	minCells int     // a picture has motion when at least this many cells moved
+}
+
+var sensitivities = map[string]sensitivity{
+	"low":    {35, 0.30, 2},
+	"medium": {25, 0.20, 1},
+	"high":   {18, 0.10, 1},
+}
+
+const defaultSensitivity = "medium"
+
+// Grid is a set of motion grid cells, bit y*gridW+x for cell (x, y).
+type Grid [3]uint64
+
+func (g *Grid) set(i int)     { g[i/64] |= 1 << (i % 64) }
+func (g Grid) has(i int) bool { return g[i/64]&(1<<(i%64)) != 0 }
+func (g *Grid) add(o Grid) {
+	for i := range g {
+		g[i] |= o[i]
+	}
+}
+func (g Grid) count() int {
+	return bits.OnesCount64(g[0]) + bits.OnesCount64(g[1]) + bits.OnesCount64(g[2])
+}
+
+func (g Grid) MarshalText() ([]byte, error) {
+	return fmt.Appendf(nil, "%016x%016x%016x", g[0], g[1], g[2]), nil
+}
+
+func (g *Grid) UnmarshalText(b []byte) error {
+	if len(b) != 48 {
+		return errors.New("grid: want 48 hex digits")
+	}
+	for i := range g {
+		if _, err := fmt.Sscanf(string(b[i*16:i*16+16]), "%016x", &g[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// MotionEvent is one stretch of motion on one camera.
+type MotionEvent struct {
+	Cam   string    `json:"cam"`
+	Start time.Time `json:"start"`
+	End   time.Time `json:"end"`   // last moment with motion; zero while it goes on
+	Peak  float64   `json:"peak"`  // largest share of grid cells moving at once, 0..1
+	Cells Grid      `json:"cells"` // cells that moved at some point during the event
+}
+
+// detector turns pictures into motion events.
+type detector struct {
+	sens    sensitivity
+	confirm int // pictures in a row with motion that start an event
+
+	bg     []float32
+	lastAt time.Time // time of the previous picture
+
+	run      int // pictures in a row with motion
+	runStart time.Time
+	runCells Grid
+	runPeak  float64
+
+	ev   *MotionEvent // the event going on, if any
+	last time.Time    // last picture with motion in ev
+}
+
+func newDetector(sens sensitivity, confirm int) *detector {
+	return &detector{sens: sens, confirm: confirm}
+}
+
+// rateFor converts a per-picture rate at motionFPS to dt between pictures.
+func rateFor(r float64, dt time.Duration) float32 {
+	dt = min(max(dt, 0), 10*time.Second)
+	return float32(1 - math.Pow(1-r, dt.Seconds()*motionFPS))
+}
+
+// analyze compares one picture taken at t with the background and updates it.
+func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
+	dt := t.Sub(d.lastAt)
+	d.lastAt = t
+	if d.bg == nil {
+		d.bg = make([]float32, len(f))
+		for i, v := range f {
+			d.bg[i] = float32(v)
+		}
+		return
+	}
+	var counts [gridW * gridH]int
+	changed := 0
+	th := float32(d.sens.pixDiff)
+	still, moving := rateFor(bgRate, dt), rateFor(bgRateMoving, dt)
+	for y := 0; y < motionH; y++ {
+		row := y * gridH / motionH * gridW
+		for x := 0; x < motionW; x++ {
+			i := y*motionW + x
+			diff := float32(f[i]) - d.bg[i]
+			if diff > th || diff < -th {
+				counts[row+x*gridW/motionW]++
+				changed++
+				d.bg[i] += diff * moving
+			} else {
+				d.bg[i] += diff * still
+			}
+		}
+	}
+	need := d.sens.cellFrac * float64(motionW/gridW*motionH/gridH)
+	for c, k := range counts {
+		if float64(k) >= need {
+			cells.set(c)
+			n++
+		}
+	}
+	if float64(changed) > motionLightFrac*float64(len(f)) || float64(n) > motionLightCell*gridW*gridH {
+		for i, v := range f { // take the new lighting as the background at once
+			d.bg[i] = float32(v)
+		}
+		return Grid{}, 0
+	}
+	return cells, n
+}
+
+// feed processes one picture of motionW x motionH gray bytes taken at t.
+// It returns the events that started (End is zero) or ended with it.
+func (d *detector) feed(f []byte, t time.Time) []MotionEvent {
+	cells, n := d.analyze(f, t)
+	moving := n >= d.sens.minCells
+	peak := float64(n) / (gridW * gridH)
+	if moving {
+		if d.run == 0 {
+			d.runStart, d.runCells, d.runPeak = t, Grid{}, 0
+		}
+		d.run++
+		d.runCells.add(cells)
+		d.runPeak = max(d.runPeak, peak)
+	} else {
+		d.run = 0
+	}
+
+	var out []MotionEvent
+	if d.ev != nil {
+		if moving {
+			d.ev.Cells.add(cells)
+			d.ev.Peak = max(d.ev.Peak, peak)
+			d.last = t
+		}
+		if t.Sub(d.last) > motionEndGap || t.Sub(d.ev.Start) >= motionMaxEvent {
+			out = append(out, d.end())
+			if moving { // split: the motion goes on in a new event
+				d.ev, d.last = &MotionEvent{Start: t, Peak: peak, Cells: cells}, t
+				out = append(out, *d.ev)
+			}
+		}
+	} else if moving && d.run >= d.confirm {
+		d.ev, d.last = &MotionEvent{Start: d.runStart, Peak: d.runPeak, Cells: d.runCells}, t
+		out = append(out, *d.ev)
+	}
+	return out
+}
+
+func (d *detector) end() MotionEvent {
+	ev := *d.ev
+	ev.End = d.last
+	d.ev = nil
+	return ev
+}
+
+// flush ends the event going on, when pictures stop coming.
+func (d *detector) flush() []MotionEvent {
+	if d.ev == nil {
+		return nil
+	}
+	return []MotionEvent{d.end()}
+}
+
+// substreamURL guesses the low-resolution second stream of an IP camera from
+// its main stream address, or returns "".
+func substreamURL(u string) string {
+	switch {
+	case strings.Contains(u, "subtype=0"): // Dahua and its many rebrands
+		return strings.Replace(u, "subtype=0", "subtype=1", 1)
+	case hikMainRe.MatchString(u): // Hikvision: channel 101 -> 102
+		return hikMainRe.ReplaceAllString(u, "${1}02${2}")
+	}
+	return ""
+}
+
+var hikMainRe = regexp.MustCompile(`(?i)(/Streaming/Channels/\d*)01(\b|$)`)
+
+// motionSource is one way to get pictures of a camera.
+type motionSource struct {
+	name      string
+	input     []string // ffmpeg input options, ending with -i
+	keyframes bool     // only keyframes are decoded: a picture every few seconds
+}
+
+// motionSources lists where pictures of an IP camera can come from, best
+// first: its low-resolution substream, then only the keyframes of its main
+// stream (a picture every 1-4 s; the other pictures are not decoded, which
+// keeps even a large H.265 stream cheap). USB and HTTP cameras are not
+// analyzed: the device or stream usually allows only one reader.
+func motionSources(cam Camera) []motionSource {
+	if cam.Type != "rtsp" || cam.URL == "" {
+		return nil
+	}
+	rtsp := []string{"-rtsp_transport", "tcp", "-timeout", "15000000"}
+	var out []motionSource
+	if sub := substreamURL(cam.URL); sub != "" {
+		out = append(out, motionSource{name: "보조 스트림", input: append(rtsp[:4:4], "-i", sub)})
+	}
+	return append(out, motionSource{name: "주 스트림 키프레임", keyframes: true,
+		input: append(rtsp[:4:4], "-skip_frame", "nokey", "-i", cam.URL)})
+}
+
+func motionArgs(src motionSource) []string {
+	vf := fmt.Sprintf("fps=%d,scale=%d:%d:flags=area,format=gray", motionFPS, motionW, motionH)
+	if src.keyframes {
+		vf = fmt.Sprintf("scale=%d:%d:flags=area,format=gray", motionW, motionH)
+	}
+	a := append([]string{"-hide_banner", "-loglevel", "error", "-nostats"}, src.input...)
+	// passthrough: one picture out per picture decoded, never repeated to
+	// fill a frame rate
+	return append(a, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1")
+}
+
+type motionSpec struct {
+	Cam        Camera
+	StorageDir string
+	FFmpeg     string
+	Sens       string
+}
+
+type motionWorker struct {
+	spec   motionSpec
+	sink   func(MotionEvent)
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// MotionManager runs a motion analyzer for each enabled camera.
+type MotionManager struct {
+	mu      sync.Mutex
+	workers map[string]*motionWorker
+	sink    func(MotionEvent) // receives every started and ended event; must be quick
+}
+
+func newMotionManager(sink func(MotionEvent)) *MotionManager {
+	return &MotionManager{workers: map[string]*motionWorker{}, sink: sink}
+}
+
+// Apply starts, stops or restarts analyzers so they match cfg.
+func (m *MotionManager) Apply(cfg Config, ffmpeg string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	want := map[string]motionSpec{}
+	if ffmpeg != "" {
+		for _, c := range cfg.Cameras {
+			if c.Enabled && len(motionSources(c)) > 0 {
+				want[c.ID] = motionSpec{c, cfg.StorageDir, ffmpeg, defaultSensitivity}
+			}
+		}
+	}
+	for id, w := range m.workers {
+		if s, ok := want[id]; !ok || !reflect.DeepEqual(s, w.spec) {
+			w.cancel()
+			<-w.done
+			delete(m.workers, id)
+		}
+	}
+	for id, s := range want {
+		if _, ok := m.workers[id]; !ok {
+			ctx, cancel := context.WithCancel(context.Background())
+			w := &motionWorker{spec: s, sink: m.sink, cancel: cancel, done: make(chan struct{})}
+			m.workers[id] = w
+			go w.run(ctx)
+		}
+	}
+}
+
+func (m *MotionManager) StopAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, w := range m.workers {
+		w.cancel()
+		<-w.done
+		delete(m.workers, id)
+	}
+}
+
+// run keeps an analyzer going. A source that gives no picture at all is
+// swapped for the next one, so a camera without a substream still gets
+// analyzed.
+func (w *motionWorker) run(ctx context.Context) {
+	defer close(w.done)
+	srcs := motionSources(w.spec.Cam)
+	sens, ok := sensitivities[w.spec.Sens]
+	if !ok {
+		sens = sensitivities[defaultSensitivity]
+	}
+	idx, backoff := 0, 2*time.Second
+	var lastErr string
+	for ctx.Err() == nil {
+		began := time.Now()
+		frames, err := w.runOnce(ctx, srcs[idx], sens)
+		if ctx.Err() != nil {
+			return
+		}
+		if msg := fmt.Sprintf("%s: %v", srcs[idx].name, err); msg != lastErr { // log each new failure once
+			log.Printf("[%s] 움직임 분석 중단, 다시 시작합니다 (%s)", w.spec.Cam.Name, msg)
+			lastErr = msg
+		}
+		if frames == 0 {
+			idx = (idx + 1) % len(srcs)
+		}
+		if time.Since(began) > time.Minute {
+			backoff = 2 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, time.Minute)
+	}
+}
+
+func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensitivity) (frames int, err error) {
+	s := w.spec
+	cmd := exec.Command(s.FFmpeg, motionArgs(src)...)
+	cmd.Dir = s.StorageDir
+	setProcAttrs(cmd)
+	lowPriority(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return 0, err
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("ffmpeg 실행 실패: %w", err)
+	}
+
+	var tailMu sync.Mutex
+	var tail string
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		sc := bufio.NewScanner(stderr)
+		for sc.Scan() {
+			tailMu.Lock()
+			tail = sc.Text()
+			tailMu.Unlock()
+		}
+		io.Copy(io.Discard, stderr)
+	}()
+
+	// Kill ffmpeg when asked to stop or when pictures stop coming; either
+	// way the read below then fails and the loop ends.
+	var lastPic atomic.Int64
+	lastPic.Store(time.Now().UnixNano())
+	var stalled atomic.Bool
+	readDone := make(chan struct{})
+	go func() {
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-readDone:
+				return
+			case <-ctx.Done():
+				cmd.Process.Kill()
+				return
+			case <-t.C:
+				if time.Since(time.Unix(0, lastPic.Load())) > motionStall {
+					stalled.Store(true)
+					cmd.Process.Kill()
+					return
+				}
+			}
+		}
+	}()
+
+	confirm := 2
+	if src.keyframes {
+		confirm = 1
+	}
+	d := newDetector(sens, confirm)
+	emit := func(evs []MotionEvent) {
+		for _, ev := range evs {
+			ev.Cam = s.Cam.ID
+			w.sink(ev)
+		}
+	}
+	pic := make([]byte, motionW*motionH)
+	for {
+		if _, err = io.ReadFull(stdout, pic); err != nil {
+			break
+		}
+		now := time.Now()
+		lastPic.Store(now.UnixNano())
+		frames++
+		emit(d.feed(pic, now))
+	}
+	close(readDone)
+	emit(d.flush())
+	cmd.Process.Kill()
+	<-stderrDone
+	werr := cmd.Wait()
+
+	tailMu.Lock()
+	defer tailMu.Unlock()
+	switch {
+	case stalled.Load():
+		return frames, errors.New("영상이 들어오지 않습니다")
+	case tail != "":
+		return frames, errors.New(redact(tail))
+	case werr != nil:
+		return frames, werr
+	}
+	return frames, err
+}
