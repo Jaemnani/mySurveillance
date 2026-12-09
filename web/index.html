@@ -844,6 +844,7 @@ async function openSettings() {
     cams = c.cameras || []; openCams.clear(); newCams.clear(); scanResult = null; $('scanBox').classList.add('hide');
     renderCams();
     $('setDlg').showModal();
+    hostEdited = false;
     pollTunnel();
     if (!devices) api('devices').then(d => { devices = d; renderCams(); }).catch(() => {});
   } catch (e) { toast(e.message); }
@@ -1021,6 +1022,10 @@ $('pwBtn').onclick = async () => {
 /* ---------- remote access (Cloudflare quick tunnel) ---------- */
 const TUN_STATE = {off: '꺼져 있습니다.', starting: '외부 주소를 만드는 중입니다…', on: '켜져 있습니다. 아래 주소로 어디서든 접속할 수 있습니다.', retrying: '연결이 끊겨 다시 시도하는 중입니다…'};
 let tun = null, tunTimer = 0, tunQR = '', extOffArmed = 0;
+// The address field shows the saved address until the user types in it;
+// polling must not undo an edit that is not saved yet.
+let hostEdited = false;
+$('extHost').oninput = () => { hostEdited = true; };
 function drawTunnel() {
   if (extOffArmed) return; // keep the "press again" warning on screen
   const t = tun || {state: 'off'};
@@ -1035,7 +1040,7 @@ function drawTunnel() {
     ? '고정 주소 ' + t.host + ' 를 씁니다. 재시작해도 주소가 그대로입니다. 켜려면 8자 이상 비밀번호가 필요합니다.'
     : 'Cloudflare 무료 임시 터널을 씁니다. 공유기 설정은 필요 없지만 다시 켤 때마다 주소가 바뀝니다. 켜려면 8자 이상 비밀번호가 필요합니다.';
   $('extFixClear').classList.toggle('hide', !t.fixed);
-  if (t.fixed && document.activeElement !== $('extHost')) $('extHost').value = t.host;
+  if (t.fixed && !hostEdited) $('extHost').value = t.host;
   $('extOn').querySelector('p').textContent = t.fixed ? '휴대폰 카메라로 QR을 찍어 연 뒤, 공유 → "홈 화면에 추가"를 하면 앱처럼 쓸 수 있습니다.' : '휴대폰 카메라로 QR을 찍어 여세요. 주소는 다시 켤 때마다 바뀝니다.';
   if (t.url) {
     $('extURL').href = $('extURL').textContent = t.url;
@@ -1081,14 +1086,31 @@ async function saveFixed(clear) {
   if (!clear && (!body.host || !body.token)) { toast('주소와 터널 토큰을 모두 넣으세요.'); return; }
   try {
     tun = await api('tunnel', 'PUT', body);
-    $('extToken').value = $('extPw2').value = '';
+    $('extToken').value = $('extPw2').value = ''; hostEdited = false;
     toast(clear ? '임시 주소로 되돌렸습니다.' : '고정 주소를 저장했습니다.' + (tun.enabled ? '' : ' "켜기"를 누르면 연결됩니다.'));
     drawTunnel(); pollTunnel();
   } catch (e) { toast(e.message); }
 }
 $('extFixSave').onclick = () => saveFixed(false);
 $('extFixClear').onclick = () => saveFixed(true);
-$('extCopy').onclick =() => navigator.clipboard.writeText($('extURL').textContent).then(() => toast('주소를 복사했습니다.'), () => toast('복사하지 못했습니다.'));
+// The Clipboard API only exists on secure pages (HTTPS or localhost); opened
+// over plain HTTP from another device on the network, copy the old way.
+$('extCopy').onclick = () => {
+  const text = $('extURL').textContent;
+  const ok = () => toast('주소를 복사했습니다.');
+  const fallback = () => {
+    const ta = el('textarea', {value: text, readOnly: true, style: 'position:fixed;opacity:0'});
+    $('setDlg').append(ta); // inside the modal dialog: outside it nothing can be selected
+    ta.select();
+    let done = false;
+    try { done = document.execCommand('copy'); } catch {}
+    ta.remove();
+    if (done) ok();
+    else { getSelection().selectAllChildren($('extURL')); toast('주소를 길게 누르거나 Ctrl+C로 복사하세요.'); }
+  };
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(ok, fallback);
+  else fallback();
+};
 
 /* ---------- boot ---------- */
 async function start() {
