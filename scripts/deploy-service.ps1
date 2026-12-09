@@ -20,7 +20,9 @@ $dest = if ($m.Success) { $m.Groups[1].Value } else { ($svc.PathName -split ' ')
 $bak = "$dest.bak"
 if (-not (Test-Path $new)) { throw "새 빌드가 없습니다: $new (먼저 빌드하세요)" }
 
-$dataDir = Join-Path $env:ProgramData 'mySurveillance'
+# The service is started with "run --data <dir>"; read the same config it uses.
+$d = [regex]::Match($svc.PathName, '--data\s+(?:"([^"]+)"|(\S+))')
+$dataDir = if ($d.Success) { $d.Groups[1].Value + $d.Groups[2].Value } else { Join-Path $env:ProgramData 'mySurveillance' }
 $cfg = Get-Content (Join-Path $dataDir 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $port = ($cfg.listen -split ':')[-1]
 # With a certificate configured the port only speaks HTTPS. The certificate is

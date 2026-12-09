@@ -203,18 +203,32 @@ func (a *App) handlePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "새 비밀번호는 4자 이상이어야 합니다")
 		return
 	}
+	errShort := fmt.Errorf("외부 접속이 켜져 있어 비밀번호는 %d자 이상이어야 합니다", minRemotePassword)
 	if len(req.New) < minRemotePassword && a.Config().Tunnel {
-		writeErr(w, 400, fmt.Sprintf("외부 접속이 켜져 있어 비밀번호는 %d자 이상이어야 합니다", minRemotePassword))
+		writeErr(w, 400, errShort.Error())
 		return
 	}
-	if a.limiter.blocked() || !checkPassword(a.Config().PasswordHash, req.Current) {
+	verified := a.Config().PasswordHash
+	if a.limiter.blocked() || !checkPassword(verified, req.Current) {
 		a.limiter.fail()
 		writeErr(w, http.StatusForbidden, "현재 비밀번호가 틀렸습니다")
 		return
 	}
 	keep := hashToken(requestToken(r))
+	newHash := hashPassword(req.New)
+	var verr error
 	err := a.Update(func(c *Config) error {
-		c.PasswordHash = hashPassword(req.New)
+		// Checked again here: another request may have changed the
+		// password or turned on remote access since the checks above.
+		if c.PasswordHash != verified {
+			verr = errPasswordChanged
+		} else if len(req.New) < minRemotePassword && c.Tunnel {
+			verr = errShort
+		}
+		if verr != nil {
+			return verr
+		}
+		c.PasswordHash = newHash
 		// sign out every other device
 		kept := c.Tokens[:0]
 		for _, t := range c.Tokens {
@@ -225,6 +239,10 @@ func (a *App) handlePassword(w http.ResponseWriter, r *http.Request) {
 		c.Tokens = kept
 		return nil
 	})
+	if verr != nil {
+		writeErr(w, http.StatusConflict, verr.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -438,7 +456,7 @@ func (a *App) handlePutTunnel(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	var token, host string
+	var token, host, verified string
 	if req.Token != nil {
 		token = strings.TrimSpace(*req.Token)
 		if req.Host != nil {
@@ -461,7 +479,8 @@ func (a *App) handlePutTunnel(w http.ResponseWriter, r *http.Request) {
 		}
 		// Opening to the internet is confirmed with the password, and a short
 		// one must be changed first.
-		if a.limiter.blocked() || !checkPassword(a.Config().PasswordHash, req.Password) {
+		verified = a.Config().PasswordHash
+		if a.limiter.blocked() || !checkPassword(verified, req.Password) {
 			a.limiter.fail()
 			writeErr(w, http.StatusForbidden, "비밀번호가 틀렸습니다")
 			return
@@ -472,19 +491,32 @@ func (a *App) handlePutTunnel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Update also applies the tunnel, in the same order as the saved settings.
+	var verr error
 	err := a.Update(func(c *Config) error {
+		// The password checked above must still be the one in use, or a
+		// short one set meanwhile could stay while the tunnel is open.
+		if verified != "" && c.PasswordHash != verified {
+			verr = errPasswordChanged
+			return verr
+		}
 		c.Tunnel = req.Enabled
 		if req.Token != nil { // otherwise keep the address set up before
 			c.TunnelToken, c.TunnelHost = token, host
 		}
 		return nil
 	})
+	if verr != nil {
+		writeErr(w, http.StatusConflict, verr.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, a.tunnelStatus())
 }
+
+var errPasswordChanged = errors.New("그 사이에 비밀번호가 바뀌었습니다. 새 비밀번호로 다시 시도하세요")
 
 var (
 	hostRe  = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
