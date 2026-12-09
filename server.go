@@ -120,6 +120,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/discover", a.auth(a.handleDiscover))
 	mux.HandleFunc("POST /api/v1/discover/onvif", a.auth(a.handleONVIFStream))
 	mux.HandleFunc("GET /api/v1/recordings", a.auth(a.handleRecordings))
+	mux.HandleFunc("GET /api/v1/events", a.auth(a.handleEvents))
 	mux.HandleFunc("GET /api/v1/tunnel", a.auth(a.handleGetTunnel))
 	mux.HandleFunc("PUT /api/v1/tunnel", a.auth(a.handlePutTunnel))
 	mux.HandleFunc("GET /api/v1/tunnel/qr.png", a.auth(a.handleTunnelQR))
@@ -414,6 +415,37 @@ func (a *App) handleRecFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	// ServeFile supports Range requests: seeking and resumable downloads.
 	http.ServeFile(w, r, filepath.Join(a.Config().StorageDir, recSubdir, cam, file))
+}
+
+// handleEvents lists a camera's motion events between from and to.
+func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	cam := q.Get("camera")
+	if !camIDRe.MatchString(cam) {
+		writeErr(w, 400, "camera 값이 필요합니다")
+		return
+	}
+	from, err1 := time.Parse(time.RFC3339, q.Get("from"))
+	to, err2 := time.Parse(time.RFC3339, q.Get("to"))
+	if errors.Join(err1, err2) != nil || !from.Before(to) || to.Sub(from) > maxEventRange {
+		writeErr(w, 400, "from/to 는 31일 이내의 RFC3339 시각이어야 합니다")
+		return
+	}
+	type event struct {
+		Start time.Time  `json:"start"`
+		End   *time.Time `json:"end,omitempty"` // missing while the motion goes on
+		Peak  float64    `json:"peak"`
+		Cells Grid       `json:"cells"`
+	}
+	out := []event{}
+	for _, ev := range a.events.List(a.Config().StorageDir, cam, from.Local(), to.Local()) {
+		e := event{Start: ev.Start, Peak: ev.Peak, Cells: ev.Cells}
+		if !ev.End.IsZero() {
+			e.End = &ev.End
+		}
+		out = append(out, e)
+	}
+	writeJSON(w, 200, map[string]any{"camera": cam, "events": out})
 }
 
 func (a *App) handleLiveFile(w http.ResponseWriter, r *http.Request) {

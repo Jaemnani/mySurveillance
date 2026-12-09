@@ -28,6 +28,7 @@ type App struct {
 	ffmpeg  string
 	mgr     *Manager
 	motion  *MotionManager
+	events  *EventStore
 	store   *Storage
 	vod     vodCache
 	limiter loginLimiter
@@ -87,16 +88,9 @@ func localAddr(listen string) string {
 
 // motionEvent receives every motion event as it starts and ends.
 func (a *App) motionEvent(ev MotionEvent) {
-	if ev.End.IsZero() {
-		return
+	if err := a.events.Add(a.Config().StorageDir, ev); err != nil {
+		log.Printf("[%s] 움직임 기록 실패: %v", ev.Cam, err)
 	}
-	name := ev.Cam
-	for _, c := range a.Config().Cameras {
-		if c.ID == ev.Cam {
-			name = c.Name
-		}
-	}
-	log.Printf("[%s] 움직임 %s~%s (최대 %.0f%%)", name, ev.Start.Format("15:04:05"), ev.End.Format("15:04:05"), ev.Peak*100)
 }
 
 func (a *App) initialPasswordFile() string { return filepath.Join(a.dataDir, "initial-password.txt") }
@@ -126,6 +120,7 @@ func runApp(ctx context.Context, dataDir string) error {
 	bindChildren()
 
 	a := &App{dataDir: dataDir, cfgPath: filepath.Join(dataDir, "config.json"), mgr: newManager(), store: &Storage{}}
+	a.events = newEventStore()
 	a.motion = newMotionManager(a.motionEvent)
 	cfg, fresh, err := loadConfig(a.cfgPath, dataDir)
 	if err != nil {
