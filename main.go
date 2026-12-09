@@ -27,6 +27,7 @@ type App struct {
 	cfgPath string
 	ffmpeg  string
 	mgr     *Manager
+	motion  *MotionManager
 	store   *Storage
 	vod     vodCache
 	limiter loginLimiter
@@ -66,6 +67,7 @@ func (a *App) Update(fn func(*Config) error) error {
 	a.cfg = next
 	a.mu.Unlock()
 	a.mgr.Apply(next.clone(), a.ffmpeg)
+	a.motion.Apply(next.clone(), a.ffmpeg)
 	a.tunnel.Apply(next.Tunnel, next.TunnelToken, next.TunnelHost)
 	return nil
 }
@@ -81,6 +83,20 @@ func localAddr(listen string) string {
 		host = "127.0.0.1"
 	}
 	return net.JoinHostPort(host, port)
+}
+
+// motionEvent receives every motion event as it starts and ends.
+func (a *App) motionEvent(ev MotionEvent) {
+	if ev.End.IsZero() {
+		return
+	}
+	name := ev.Cam
+	for _, c := range a.Config().Cameras {
+		if c.ID == ev.Cam {
+			name = c.Name
+		}
+	}
+	log.Printf("[%s] 움직임 %s~%s (최대 %.0f%%)", name, ev.Start.Format("15:04:05"), ev.End.Format("15:04:05"), ev.Peak*100)
 }
 
 func (a *App) initialPasswordFile() string { return filepath.Join(a.dataDir, "initial-password.txt") }
@@ -110,6 +126,7 @@ func runApp(ctx context.Context, dataDir string) error {
 	bindChildren()
 
 	a := &App{dataDir: dataDir, cfgPath: filepath.Join(dataDir, "config.json"), mgr: newManager(), store: &Storage{}}
+	a.motion = newMotionManager(a.motionEvent)
 	cfg, fresh, err := loadConfig(a.cfgPath, dataDir)
 	if err != nil {
 		return err
@@ -160,6 +177,7 @@ func runApp(ctx context.Context, dataDir string) error {
 	defer stopBg()
 	go a.store.loop(bg, a.Config)
 	a.mgr.Apply(cfg.clone(), a.ffmpeg)
+	a.motion.Apply(cfg.clone(), a.ffmpeg)
 
 	srv := &http.Server{Handler: a.routes(), ReadHeaderTimeout: 15 * time.Second}
 	errc := make(chan error, 1)
@@ -178,6 +196,7 @@ func runApp(ctx context.Context, dataDir string) error {
 		log.Printf("웹 서버 오류: %v", err)
 	}
 	log.Printf("종료 중: 녹화 파일을 마무리합니다")
+	a.motion.StopAll()
 	a.mgr.StopAll()
 	sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

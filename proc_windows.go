@@ -14,6 +14,12 @@ func setProcAttrs(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
 }
 
+// lowPriority runs a background helper below normal priority, so it yields
+// the CPU to the recorders when the computer is busy. Call after setProcAttrs.
+func lowPriority(cmd *exec.Cmd) {
+	cmd.SysProcAttr.CreationFlags |= windows.BELOW_NORMAL_PRIORITY_CLASS
+}
+
 // bindChildren puts this process in a job object so that every ffmpeg child
 // dies with it, even if this process is killed. Otherwise an orphaned ffmpeg
 // would keep the camera locked and block the restarted recorder.

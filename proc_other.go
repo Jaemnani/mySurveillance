@@ -10,6 +10,7 @@ import (
 )
 
 func setProcAttrs(cmd *exec.Cmd)   {}
+func lowPriority(cmd *exec.Cmd)    {}
 func bindChildren()                {}
 func hideConsole()                 {}
 func multicastLoop(c *net.UDPConn) {}
