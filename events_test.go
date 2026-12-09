@@ -54,6 +54,12 @@ func TestEventStore(t *testing.T) {
 	if l := s.List(dir, "cam-a", day, day.AddDate(0, 0, 1)); len(l) != 2 {
 		t.Fatalf("after a torn line: %+v", l)
 	}
+	// and the next event, written after the power returns, is kept
+	next := MotionEvent{Cam: "cam-a", Start: at(10, 0, 0), End: at(10, 0, 5)}
+	s.Add(dir, next)
+	if l := s.List(dir, "cam-a", day, day.AddDate(0, 0, 1)); len(l) != 3 || l[1].Start != next.Start {
+		t.Fatalf("event after a torn line lost: %+v", l)
+	}
 	if err := s.Add(dir, MotionEvent{Cam: "../x", Start: at(1, 0, 0), End: at(1, 0, 1)}); err == nil {
 		t.Error("bad camera id accepted")
 	}

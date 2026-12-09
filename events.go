@@ -52,9 +52,17 @@ func (s *EventStore) Add(storageDir string, ev MotionEvent) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, ev.Start.Format(eventDayFmt)+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(filepath.Join(dir, ev.Start.Format(eventDayFmt)+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
+	}
+	// A line cut short by a power failure must not swallow this one: start
+	// on a new line, leaving the torn one to be skipped on its own.
+	if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+		last := make([]byte, 1)
+		if _, err := f.ReadAt(last, fi.Size()-1); err == nil && last[0] != '\n' {
+			line = append([]byte{'\n'}, line...)
+		}
 	}
 	_, err = f.Write(append(line, '\n'))
 	return errors.Join(err, f.Close())
@@ -63,6 +71,10 @@ func (s *EventStore) Add(storageDir string, ev MotionEvent) error {
 // List returns a camera's events that overlap [from, to), oldest first,
 // including the one going on.
 func (s *EventStore) List(storageDir, cam string, from, to time.Time) []MotionEvent {
+	// Held for the files and the event going on together, so an event that
+	// ends meanwhile is seen in one or the other, never in neither.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := []MotionEvent{}
 	overlaps := func(ev MotionEvent) bool {
 		end := ev.End
@@ -88,11 +100,9 @@ func (s *EventStore) List(storageDir, cam string, from, to time.Time) []MotionEv
 		}
 		f.Close()
 	}
-	s.mu.Lock()
 	if ev, ok := s.open[cam]; ok && overlaps(ev) {
 		out = append(out, ev)
 	}
-	s.mu.Unlock()
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
 	return out
 }
