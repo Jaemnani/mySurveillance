@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -50,6 +51,10 @@ type worker struct {
 	spec   spec
 	cancel context.CancelFunc
 	done   chan struct{}
+
+	// codec is the camera's video codec as last seen, kept across ffmpeg
+	// restarts so a failed probe does not lose it. Only run's goroutine uses it.
+	codec string
 
 	mu sync.Mutex
 	st CamStatus
@@ -171,11 +176,21 @@ func (w *worker) runOnce(ctx context.Context) error {
 		return err
 	}
 
+	// Stored-as-is video needs its codec known for the hvc1 tag. Recording
+	// never waits on it: when the probe fails (camera slow to answer, network
+	// not up yet at boot) the last known codec is used, and failing that the
+	// codec is read back from the live output once ffmpeg runs (see below).
+	copyVideo := s.Cam.Type == "rtsp" && !s.Cam.Transcode
 	srcCodec := ""
-	if s.Cam.Type == "rtsp" && !s.Cam.Transcode {
+	if copyVideo {
 		srcCodec = probeVideoCodec(ctx, s)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if srcCodec != "" {
+			w.codec = srcCodec
+		} else {
+			srcCodec = w.codec
 		}
 	}
 	cmd := exec.Command(s.FFmpeg, buildArgs(s, srcCodec)...)
@@ -223,22 +238,28 @@ func (w *worker) runOnce(ctx context.Context) error {
 		return s
 	}
 
+	quit := func() {
+		io.WriteString(stdin, "q\n") // lets ffmpeg finalize the current file
+		stdin.Close()
+		select {
+		case <-exited:
+		case <-time.After(8 * time.Second):
+			cmd.Process.Kill()
+			<-exited
+		}
+	}
+
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
-	lastSig, lastChange := newestSig(recDir), time.Now()
+	now := time.Now()
+	lastSig, lastChange := newestSig(recDir), now
+	liveSig, liveChange := liveDirSig(liveDir), now
 	for {
 		select {
 		case err := <-exited:
 			return fmt.Errorf("ffmpeg 종료(%v): %s", err, lastLines())
 		case <-ctx.Done():
-			io.WriteString(stdin, "q\n") // lets ffmpeg finalize the current file
-			stdin.Close()
-			select {
-			case <-exited:
-			case <-time.After(8 * time.Second):
-				cmd.Process.Kill()
-				<-exited
-			}
+			quit()
 			return ctx.Err()
 		case <-tick.C:
 			if sig := newestSig(recDir); sig != lastSig {
@@ -249,8 +270,59 @@ func (w *worker) runOnce(ctx context.Context) error {
 				<-exited
 				return errors.New("영상 데이터가 들어오지 않습니다: " + lastLines())
 			}
+			// The live output may fail without stopping the recording
+			// (onfail=ignore), but then it stays dead until ffmpeg restarts,
+			// so restart it rather than leave live view blank.
+			if sig := liveDirSig(liveDir); sig != liveSig {
+				liveSig, liveChange = sig, time.Now()
+			} else if time.Since(liveChange) > stallTimeout {
+				quit()
+				return errors.New("실시간 영상 출력이 멈춰 다시 시작합니다: " + lastLines())
+			}
+			if copyVideo && srcCodec == "" {
+				if c := liveCodec(liveDir); c != "" {
+					w.codec, srcCodec = c, c
+					if c == "hevc" {
+						quit()
+						return errors.New("H.265 영상으로 확인되어 설정을 맞춰 다시 시작합니다")
+					}
+				}
+			}
 		}
 	}
+}
+
+// liveDirSig lists the live output's segment files; it changes with every
+// new segment while the live output works. Only names are read: an open
+// handle could block ffmpeg from replacing or deleting a file on Windows.
+func liveDirSig(dir string) string {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	names := make([]string, 0, len(ents))
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), "seg") {
+			names = append(names, e.Name())
+		}
+	}
+	return strings.Join(names, ",")
+}
+
+// liveCodec reads the video codec from the live output's init segment, which
+// ffmpeg writes once at start: "hevc", "h264", or "" while not yet written.
+func liveCodec(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, "init.mp4"))
+	if err != nil {
+		return ""
+	}
+	switch {
+	case bytes.Contains(b, []byte("hev1")) || bytes.Contains(b, []byte("hvc1")):
+		return "hevc"
+	case bytes.Contains(b, []byte("avc1")):
+		return "h264"
+	}
+	return ""
 }
 
 // newestSig identifies the newest recording file and its size; if it stops
@@ -378,15 +450,17 @@ func buildArgs(s spec, srcCodec string) []string {
 	} else {
 		a = append(a, "-c:v", "copy")
 	}
-	hevc := !encode && (srcCodec == "hevc" || srcCodec == "h265")
-	live := fmt.Sprintf("hls_segment_filename=%s/%s/seg%%05d.ts", liveSubdir, cam.ID)
-	if hevc {
+	if !encode && (srcCodec == "hevc" || srcCodec == "h265") {
 		// ffmpeg's default MP4 tag for H.265 is hev1, which iPhone, Safari and
 		// QuickTime refuse to play; hvc1 is the same video with the tag they
-		// accept. H.265 live streaming likewise needs fMP4 segments, not TS.
+		// accept.
 		a = append(a, "-tag:v", "hvc1")
-		live = fmt.Sprintf("hls_segment_type=fmp4:hls_fmp4_init_filename=init.mp4:hls_segment_filename=%s/%s/seg%%05d.m4s", liveSubdir, cam.ID)
 	}
+	// Live segments are always fMP4: it carries H.264 and H.265 alike, while
+	// TS segments with H.265 play in no browser. Choosing by srcCodec would
+	// leave live view blank whenever the probe failed (e.g. network not yet
+	// up at boot) on an H.265 camera.
+	live := fmt.Sprintf("hls_segment_type=fmp4:hls_fmp4_init_filename=init.mp4:hls_segment_filename=%s/%s/seg%%05d.m4s", liveSubdir, cam.ID)
 
 	id := cam.ID
 	// One encode feeds two outputs: crash-safe MP4 files for the archive and a

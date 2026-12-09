@@ -28,20 +28,22 @@ func TestVideoCodecRe(t *testing.T) {
 }
 
 // Stored-as-is video must end up playable on Apple devices: H.265 needs the
-// hvc1 tag in recordings and fMP4 live segments, H.264 keeps TS segments.
+// hvc1 tag in recordings. Live segments are fMP4 for every codec, including
+// when the codec probe failed ("") on an H.265 camera.
 func TestCopyOutputTags(t *testing.T) {
 	ff := testFFmpeg(t)
-	for _, tc := range []struct{ codec, encoder, wantTag, liveFile string }{
-		{"hevc", "libx265", "hvc1", "init.mp4"},
-		{"h264", "libx264", "avc1", "seg00000.ts"},
+	for _, tc := range []struct{ name, codec, encoder, wantTag, liveFile string }{
+		{"hevc", "hevc", "libx265", "hvc1", "init.mp4"},
+		{"h264", "h264", "libx264", "avc1", "init.mp4"},
+		{"hevc-unprobed", "", "libx265", "hev1", "init.mp4"},
 	} {
-		t.Run(tc.codec, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			src := filepath.Join(dir, "src.ts")
 			if out, err := exec.Command(ff, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15",
 				"-f", "lavfi", "-i", "sine", "-t", "5", "-c:v", tc.encoder, "-preset", "ultrafast", "-g", "15",
 				"-c:a", "aac", "-f", "mpegts", src).CombinedOutput(); err != nil {
-				t.Skipf("cannot create %s source: %v %s", tc.codec, err, out)
+				t.Skipf("cannot create %s source: %v %s", tc.encoder, err, out)
 			}
 			s := spec{Cam: Camera{ID: "c", Type: "rtsp", URL: "rtsp://unused/", Audio: true}, StorageDir: dir, SegmentSec: 300, FFmpeg: ff}
 			args := buildArgs(s, tc.codec)
@@ -67,6 +69,10 @@ func TestCopyOutputTags(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(dir, liveSubdir, "c", "index.m3u8")); err != nil {
 				t.Error("live playlist missing")
+			}
+			// a failed probe is corrected from the live output's init segment
+			if want, got := strings.TrimPrefix(tc.encoder, "lib"), liveCodec(filepath.Join(dir, liveSubdir, "c")); got != map[string]string{"x265": "hevc", "x264": "h264"}[want] {
+				t.Errorf("liveCodec = %q for %s", got, tc.encoder)
 			}
 			// the recording must be seekable as a byte-range playlist (the file may end with a small index box)
 			idx, err := indexFMP4(recs[0])
