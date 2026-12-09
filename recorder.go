@@ -75,6 +75,7 @@ func (m *Manager) Apply(cfg Config, ffmpeg string) {
 	if ffmpeg != "" {
 		for _, c := range cfg.Cameras {
 			if c.Enabled {
+				c.Motion = "" // only the motion analyzer uses it: changing it must not restart the recording
 				want[c.ID] = spec{c, cfg.StorageDir, segmentMinutes * 60, ffmpeg}
 			}
 		}
