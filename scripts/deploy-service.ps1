@@ -23,12 +23,20 @@ if (-not (Test-Path $new)) { throw "새 빌드가 없습니다: $new (먼저 빌
 $dataDir = Join-Path $env:ProgramData 'mySurveillance'
 $cfg = Get-Content (Join-Path $dataDir 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $port = ($cfg.listen -split ':')[-1]
+# With a certificate configured the port only speaks HTTPS. The certificate is
+# issued for the real host name, not 127.0.0.1, so this local check accepts it as is.
+$scheme = 'http'
+if ($cfg.tlsCert -and $cfg.tlsKey) {
+    $scheme = 'https'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+}
 
 function Test-Healthy {
     foreach ($i in 1..30) {
         Start-Sleep -Seconds 1
         try {
-            if ((Invoke-WebRequest "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 2).Content -match '<title>mySurveillance') { return $true }
+            if ((Invoke-WebRequest "${scheme}://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 2).Content -match '<title>mySurveillance') { return $true }
         } catch {}
     }
     return $false
@@ -76,4 +84,4 @@ foreach ($c in $cams) {
     if ($ok[$c.id]) { Write-Host ("  [정상] " + $c.name) -ForegroundColor Green }
     else { Write-Host ("  [대기] " + $c.name + " - 아직 실시간 영상이 만들어지지 않았습니다. 카메라 연결을 확인하세요.") -ForegroundColor Yellow }
 }
-Write-Host "배포 완료: http://localhost:$port (문제가 있으면 $bak 로 되돌릴 수 있습니다)"
+Write-Host "배포 완료: ${scheme}://localhost:$port (문제가 있으면 $bak 로 되돌릴 수 있습니다)"

@@ -171,6 +171,10 @@ body{position:fixed;inset:0}
   #layoutBar .dim{display:none}
   #layoutBar #layoutDone{margin-left:auto}
   .cell .tools button:not(.unzoom),.cell .tools a{display:none}
+  /* A cell enlarged by a double tap has room for its tools again, and the
+     sound button is the only way to unmute a camera. */
+  #grid.solo .cell.solo .tools{opacity:1}
+  #grid.solo .cell.solo .tools button,#grid.solo .cell.solo .tools a{display:inline-block}
   #bar{padding-left:max(8px,env(safe-area-inset-left));padding-right:max(8px,env(safe-area-inset-right))}
   #ctl{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
   #ctl .left{order:1;flex:1 1 auto}
