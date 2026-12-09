@@ -183,24 +183,33 @@ func TestMotionPipeline(t *testing.T) {
 	}
 }
 
-// The camera's clock overlay changes every second in the same spot: it is
-// learned as part of the scene, and someone walking by is still seen.
+// The camera's clock overlay changes every second in the same spot, and its
+// minute digit once a minute: both are learned as part of the scene, and
+// someone walking by is still seen.
 func TestDetectorIgnoresClockOverlay(t *testing.T) {
 	s := &scene{rnd: rand.New(rand.NewSource(4)), square: 20}
 	d := newDetector(sensitivities["high"], 2)
 	t0 := time.Now()
 	frame := func(n, x int) []byte {
 		f := s.frame(x, 60)
-		for y := 2; y < 9; y++ { // a digit in the top right corner, changing every second
-			for xx := 142; xx < 150; xx++ {
+		for y := 2; y < 9; y++ { // digits in the top right corner
+			for xx := 142; xx < 150; xx++ { // seconds
 				f[y*motionW+xx] = byte(40 + (n/motionFPS)%2*180)
+			}
+			for xx := 121; xx < 129; xx++ { // minutes
+				f[y*motionW+xx] = byte(40 + (n/motionFPS/60)%2*180)
 			}
 		}
 		return f
 	}
 	var evs []MotionEvent
 	n := 0
-	for ; n < 5*60*motionFPS; n++ { // five quiet minutes with the clock running
+	// The first change of the minute digit has no history yet and may count
+	// once; after that, ten quiet minutes with the clock running report nothing.
+	for ; n < 2*60*motionFPS; n++ {
+		d.feed(frame(n, -1), t0.Add(time.Duration(n)*frameGap))
+	}
+	for ; n < 12*60*motionFPS; n++ {
 		evs = append(evs, d.feed(frame(n, -1), t0.Add(time.Duration(n)*frameGap))...)
 	}
 	if len(evs) != 0 {

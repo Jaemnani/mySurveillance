@@ -44,9 +44,12 @@ const (
 	// A cell that keeps differing is part of the scene, not motion: the
 	// camera's own clock overlay, a screen, leaves in the wind. cellActRate
 	// sets how fast each cell's share of differing pictures is followed
-	// (about 15 s), and above noisyCell the cell is left out.
+	// (about 15 s). Above noisyCell the cell is left out until it falls
+	// below quietCell, which takes about 35 s of calm: the clock's minute
+	// digit differs for most of each minute and stays left out in between.
 	cellActRate = 0.013
 	noisyCell   = 0.5
+	quietCell   = 0.1
 	// For this long after the analyzer starts it only learns the scene
 	// (background and noisy cells) and reports nothing.
 	motionWarmup = 15 * time.Second
@@ -113,6 +116,7 @@ type detector struct {
 
 	bg      []float32
 	cellAct [gridW * gridH]float32 // how often each cell differed lately, 0..1
+	noisy   [gridW * gridH]bool    // cells left out as part of the scene
 	firstAt time.Time              // time of the first picture
 	lastAt  time.Time              // time of the previous picture
 
@@ -173,8 +177,13 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 		if on {
 			all++
 		}
-		noisy := d.cellAct[c] > noisyCell
+		noisy := d.noisy[c]
 		d.cellAct[c] += (b2f(on) - d.cellAct[c]) * act
+		if a := d.cellAct[c]; a > noisyCell {
+			d.noisy[c] = true
+		} else if a < quietCell {
+			d.noisy[c] = false
+		}
 		if on && !noisy {
 			cells.set(c)
 			n++
