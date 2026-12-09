@@ -70,6 +70,19 @@ func (a *App) Update(fn func(*Config) error) error {
 	return nil
 }
 
+// localAddr is where this computer reaches the server listening on listen:
+// the configured host, or loopback when it listens on every address.
+func localAddr(listen string) string {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return listen
+	}
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
+}
+
 func (a *App) initialPasswordFile() string { return filepath.Join(a.dataDir, "initial-password.txt") }
 func (a *App) removeInitialPassword()      { os.Remove(a.initialPasswordFile()) }
 
@@ -139,7 +152,7 @@ func runApp(ctx context.Context, dataDir string) error {
 		scheme = "https"
 	}
 	port := cfg.Listen[strings.LastIndex(cfg.Listen, ":")+1:]
-	a.tunnel = &Tunnel{bin: findCloudflared(dataDir), origin: scheme + "://127.0.0.1:" + port}
+	a.tunnel = &Tunnel{bin: findCloudflared(dataDir), origin: scheme + "://" + localAddr(cfg.Listen)}
 	defer a.tunnel.Set(false)
 	a.tunnel.Apply(cfg.Tunnel, cfg.TunnelToken, cfg.TunnelHost)
 

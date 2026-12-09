@@ -24,9 +24,15 @@ if (-not (Test-Path $new)) { throw "새 빌드가 없습니다: $new (먼저 빌
 $d = [regex]::Match($svc.PathName, '--data\s+(?:"([^"]+)"|(\S+))')
 $dataDir = if ($d.Success) { $d.Groups[1].Value + $d.Groups[2].Value } else { Join-Path $env:ProgramData 'mySurveillance' }
 $cfg = Get-Content (Join-Path $dataDir 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-$port = ($cfg.listen -split ':')[-1]
+# Where this computer reaches the server: the host it is bound to, or
+# loopback when it listens on every address (":8787").
+$m = [regex]::Match($cfg.listen, '^(?:\[(?<h>[^\]]*)\]|(?<h>[^:]*)):(?<p>\d+)$')
+$port = $m.Groups['p'].Value
+$hostName = $m.Groups['h'].Value
+if (-not $hostName -or $hostName -eq '0.0.0.0' -or $hostName -eq '::') { $hostName = '127.0.0.1' }
+if ($hostName.Contains(':')) { $hostName = "[$hostName]" }
 # With a certificate configured the port only speaks HTTPS. The certificate is
-# issued for the real host name, not 127.0.0.1, so this local check accepts it as is.
+# issued for the real host name, not this local address, so the check accepts it as is.
 $scheme = 'http'
 if ($cfg.tlsCert -and $cfg.tlsKey) {
     $scheme = 'https'
@@ -38,7 +44,7 @@ function Test-Healthy {
     foreach ($i in 1..30) {
         Start-Sleep -Seconds 1
         try {
-            if ((Invoke-WebRequest "${scheme}://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 2).Content -match '<title>mySurveillance') { return $true }
+            if ((Invoke-WebRequest "${scheme}://${hostName}:$port/" -UseBasicParsing -TimeoutSec 2).Content -match '<title>mySurveillance') { return $true }
         } catch {}
     }
     return $false
