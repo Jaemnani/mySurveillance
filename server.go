@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
@@ -13,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/skip2/go-qrcode"
 )
 
 //go:embed web
@@ -117,6 +120,9 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/discover", a.auth(a.handleDiscover))
 	mux.HandleFunc("POST /api/v1/discover/onvif", a.auth(a.handleONVIFStream))
 	mux.HandleFunc("GET /api/v1/recordings", a.auth(a.handleRecordings))
+	mux.HandleFunc("GET /api/v1/tunnel", a.auth(a.handleGetTunnel))
+	mux.HandleFunc("PUT /api/v1/tunnel", a.auth(a.handlePutTunnel))
+	mux.HandleFunc("GET /api/v1/tunnel/qr.png", a.auth(a.handleTunnelQR))
 	mux.HandleFunc("GET /rec/{cam}/{file}", a.auth(a.handleRecFile))
 	mux.HandleFunc("GET /live/{cam}/{file}", a.auth(a.handleLiveFile))
 
@@ -136,7 +142,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.limiter.blocked() {
-		writeErr(w, http.StatusTooManyRequests, "로그인 시도가 너무 많습니다. 1분 뒤 다시 시도하세요")
+		writeErr(w, http.StatusTooManyRequests, "로그인 시도가 너무 많습니다. 잠시 뒤 다시 시도하세요")
 		return
 	}
 	if !checkPassword(a.Config().PasswordHash, req.Password) {
@@ -197,14 +203,32 @@ func (a *App) handlePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "새 비밀번호는 4자 이상이어야 합니다")
 		return
 	}
-	if a.limiter.blocked() || !checkPassword(a.Config().PasswordHash, req.Current) {
+	errShort := fmt.Errorf("외부 접속이 켜져 있어 비밀번호는 %d자 이상이어야 합니다", minRemotePassword)
+	if len(req.New) < minRemotePassword && a.Config().Tunnel {
+		writeErr(w, 400, errShort.Error())
+		return
+	}
+	verified := a.Config().PasswordHash
+	if a.limiter.blocked() || !checkPassword(verified, req.Current) {
 		a.limiter.fail()
 		writeErr(w, http.StatusForbidden, "현재 비밀번호가 틀렸습니다")
 		return
 	}
 	keep := hashToken(requestToken(r))
+	newHash := hashPassword(req.New)
+	var verr error
 	err := a.Update(func(c *Config) error {
-		c.PasswordHash = hashPassword(req.New)
+		// Checked again here: another request may have changed the
+		// password or turned on remote access since the checks above.
+		if c.PasswordHash != verified {
+			verr = errPasswordChanged
+		} else if len(req.New) < minRemotePassword && c.Tunnel {
+			verr = errShort
+		}
+		if verr != nil {
+			return verr
+		}
+		c.PasswordHash = newHash
 		// sign out every other device
 		kept := c.Tokens[:0]
 		for _, t := range c.Tokens {
@@ -215,6 +239,10 @@ func (a *App) handlePassword(w http.ResponseWriter, r *http.Request) {
 		c.Tokens = kept
 		return nil
 	})
+	if verr != nil {
+		writeErr(w, http.StatusConflict, verr.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -399,4 +427,114 @@ func (a *App) handleLiveFile(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	}
 	http.ServeFile(w, r, filepath.Join(a.Config().StorageDir, liveSubdir, cam, file))
+}
+
+// minRemotePassword is the shortest password allowed while the viewer is
+// reachable from the internet.
+const minRemotePassword = 8
+
+func (a *App) tunnelStatus() TunnelStatus {
+	if a.tunnel == nil {
+		return TunnelStatus{State: "off"}
+	}
+	return a.tunnel.Status()
+}
+
+func (a *App) handleGetTunnel(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, a.tunnelStatus())
+}
+
+func (a *App) handlePutTunnel(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled  bool   `json:"enabled"`
+		Password string `json:"password"`
+		// Fixed address (named tunnel). Sent only to change it; an empty
+		// token removes it. The token is never sent back.
+		Host  *string `json:"host"`
+		Token *string `json:"token"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	var token, host, verified string
+	if req.Token != nil {
+		token = strings.TrimSpace(*req.Token)
+		if req.Host != nil {
+			host = strings.ToLower(strings.TrimSpace(*req.Host))
+		}
+		if token == "" {
+			host = ""
+		} else if !hostRe.MatchString(host) {
+			writeErr(w, 400, "고정 주소는 cctv.example.com 같은 도메인 이름이어야 합니다")
+			return
+		} else if !tokenRe.MatchString(token) {
+			writeErr(w, 400, "터널 토큰 형식이 올바르지 않습니다")
+			return
+		}
+	}
+	if req.Enabled || req.Token != nil {
+		if !a.tunnelStatus().Available {
+			writeErr(w, http.StatusServiceUnavailable, "cloudflared를 찾을 수 없어 외부 접속을 켤 수 없습니다")
+			return
+		}
+		// Opening to the internet is confirmed with the password, and a short
+		// one must be changed first.
+		verified = a.Config().PasswordHash
+		if a.limiter.blocked() || !checkPassword(verified, req.Password) {
+			a.limiter.fail()
+			writeErr(w, http.StatusForbidden, "비밀번호가 틀렸습니다")
+			return
+		}
+		if req.Enabled && len(req.Password) < minRemotePassword {
+			writeErr(w, 400, fmt.Sprintf("외부 접속을 켜려면 먼저 비밀번호를 %d자 이상으로 바꾸세요", minRemotePassword))
+			return
+		}
+	}
+	// Update also applies the tunnel, in the same order as the saved settings.
+	var verr error
+	err := a.Update(func(c *Config) error {
+		// The password checked above must still be the one in use, or a
+		// short one set meanwhile could stay while the tunnel is open.
+		if verified != "" && c.PasswordHash != verified {
+			verr = errPasswordChanged
+			return verr
+		}
+		c.Tunnel = req.Enabled
+		if req.Token != nil { // otherwise keep the address set up before
+			c.TunnelToken, c.TunnelHost = token, host
+		}
+		return nil
+	})
+	if verr != nil {
+		writeErr(w, http.StatusConflict, verr.Error())
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, a.tunnelStatus())
+}
+
+var errPasswordChanged = errors.New("그 사이에 비밀번호가 바뀌었습니다. 새 비밀번호로 다시 시도하세요")
+
+var (
+	hostRe  = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
+	tokenRe = regexp.MustCompile(`^[A-Za-z0-9+/=_-]{40,1000}$`)
+)
+
+func (a *App) handleTunnelQR(w http.ResponseWriter, r *http.Request) {
+	st := a.tunnelStatus()
+	if st.URL == "" {
+		writeErr(w, 404, "외부 접속 주소가 아직 없습니다")
+		return
+	}
+	png, err := qrcode.Encode(st.URL, qrcode.Medium, 256)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write(png)
 }

@@ -55,7 +55,13 @@ type Config struct {
 	TLSCert      string   `json:"tlsCert,omitempty"`
 	TLSKey       string   `json:"tlsKey,omitempty"`
 	PasswordHash string   `json:"passwordHash"`
-	Tokens       []Token  `json:"tokens,omitempty"`
+	// Tunnel publishes the viewer on the internet through a Cloudflare quick tunnel.
+	Tunnel bool `json:"tunnel,omitempty"`
+	// TunnelToken and TunnelHost select a named tunnel on the user's own
+	// domain, which keeps the same address; without them a quick tunnel is used.
+	TunnelToken string  `json:"tunnelToken,omitempty"`
+	TunnelHost  string  `json:"tunnelHost,omitempty"`
+	Tokens      []Token `json:"tokens,omitempty"`
 }
 
 func (c Config) clone() Config {

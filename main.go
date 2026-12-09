@@ -30,6 +30,7 @@ type App struct {
 	store   *Storage
 	vod     vodCache
 	limiter loginLimiter
+	tunnel  *Tunnel
 
 	updMu sync.Mutex // serializes Update, including applying to recorders
 	mu    sync.RWMutex
@@ -42,11 +43,13 @@ func (a *App) Config() Config {
 	return a.cfg.clone()
 }
 
-// Update changes the config, persists it and re-applies it to the recorders.
+// Update changes the config, persists it and re-applies it to the recorders
+// and the tunnel.
 //
 // Whole updates run one at a time: applying to the recorders can take seconds
 // (ffmpeg is stopped gracefully), and two overlapping updates must not apply
-// their snapshots out of order. Readers of Config are not blocked meanwhile.
+// their snapshots out of order; a late one could otherwise reopen the tunnel
+// after it was turned off. Readers of Config are not blocked meanwhile.
 func (a *App) Update(fn func(*Config) error) error {
 	a.updMu.Lock()
 	defer a.updMu.Unlock()
@@ -63,7 +66,21 @@ func (a *App) Update(fn func(*Config) error) error {
 	a.cfg = next
 	a.mu.Unlock()
 	a.mgr.Apply(next.clone(), a.ffmpeg)
+	a.tunnel.Apply(next.Tunnel, next.TunnelToken, next.TunnelHost)
 	return nil
+}
+
+// localAddr is where this computer reaches the server listening on listen:
+// the configured host, or loopback when it listens on every address.
+func localAddr(listen string) string {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return listen
+	}
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func (a *App) initialPasswordFile() string { return filepath.Join(a.dataDir, "initial-password.txt") }
@@ -80,7 +97,9 @@ func setupLog(dataDir string) {
 	if err != nil {
 		return
 	}
-	log.SetOutput(io.MultiWriter(os.Stderr, f))
+	// The file goes first: a Windows service has no stderr, and MultiWriter
+	// stops at the first writer that fails.
+	log.SetOutput(io.MultiWriter(f, os.Stderr))
 }
 
 func runApp(ctx context.Context, dataDir string) error {
@@ -128,6 +147,15 @@ func runApp(ctx context.Context, dataDir string) error {
 		log.Printf("ffmpeg: %s", a.ffmpeg)
 	}
 
+	scheme := "http"
+	if cfg.TLSCert != "" && cfg.TLSKey != "" {
+		scheme = "https"
+	}
+	port := cfg.Listen[strings.LastIndex(cfg.Listen, ":")+1:]
+	a.tunnel = &Tunnel{bin: findCloudflared(dataDir), origin: scheme + "://" + localAddr(cfg.Listen)}
+	defer a.tunnel.Set(false)
+	a.tunnel.Apply(cfg.Tunnel, cfg.TunnelToken, cfg.TunnelHost)
+
 	bg, stopBg := context.WithCancel(context.Background())
 	defer stopBg()
 	go a.store.loop(bg, a.Config)
@@ -142,7 +170,6 @@ func runApp(ctx context.Context, dataDir string) error {
 			errc <- srv.Serve(ln)
 		}
 	}()
-	port := cfg.Listen[strings.LastIndex(cfg.Listen, ":")+1:]
 	log.Printf("mySurveillance %s 실행 중 — 이 컴퓨터에서 http://localhost:%s 로 접속하세요 (데이터: %s)", version, port, dataDir)
 
 	select {
@@ -178,6 +205,7 @@ func main() {
   run        녹화 시작 (기본값)
   install    컴퓨터가 켜질 때 자동 시작하도록 등록 (관리자 권한, --user 는 권한 불필요)
   uninstall  자동 시작 해제
+  open       이 컴퓨터의 브라우저로 화면 열기
   devices    연결된 USB 카메라·마이크 목록
   version    버전
 
@@ -216,6 +244,14 @@ func main() {
 	case "uninstall":
 		fail(uninstallAutostart())
 		fmt.Println("자동 시작을 해제했습니다.")
+	case "open":
+		cfg, _, err := loadConfig(filepath.Join(*dataDir, "config.json"), *dataDir)
+		fail(err)
+		scheme := "http"
+		if cfg.TLSCert != "" && cfg.TLSKey != "" {
+			scheme = "https"
+		}
+		fail(openBrowser(scheme + "://localhost:" + cfg.Listen[strings.LastIndex(cfg.Listen, ":")+1:]))
 	case "devices":
 		ff := findFFmpeg("", *dataDir)
 		if ff == "" {
