@@ -296,3 +296,33 @@ func TestDetectorSeesRepeatedSmallCrossings(t *testing.T) {
 		t.Errorf("seen %d of 10 crossings", seen)
 	}
 }
+
+// With a picture every 4 s (keyframes only), lighting changes in a row do
+// not teach the detector that the whole picture flickers.
+func TestDetectorLightingDoesNotMaskScene(t *testing.T) {
+	s := &scene{rnd: rand.New(rand.NewSource(7)), square: 20}
+	d := newDetector(sensitivities["medium"], 1)
+	t0 := time.Now()
+	var evs []MotionEvent
+	n := 0
+	feed := func(x int) {
+		evs = append(evs, d.feed(s.frame(x, 50), t0.Add(time.Duration(n)*4*time.Second))...)
+		n++
+	}
+	for k := 0; k < 6; k++ { // warm-up
+		feed(-1)
+	}
+	for _, light := range []int{60, 0, 60} { // three lighting changes in a row
+		s.light = light
+		feed(-1)
+	}
+	feed(-1)
+	if len(evs) != 0 {
+		t.Fatalf("lighting reported as motion: %+v", evs)
+	}
+	feed(40) // then something moves
+	feed(70)
+	if len(evs) == 0 {
+		t.Error("motion after lighting changes not seen")
+	}
+}

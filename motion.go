@@ -189,10 +189,20 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 	all := 0 // differing cells, noisy ones included
 	var on [gridW * gridH]bool
 	for c, k := range counts {
-		on[c] = float64(k) >= need
-		if on[c] {
+		if on[c] = float64(k) >= need; on[c] {
 			all++
 		}
+	}
+	// A lighting change is no motion and teaches nothing about the cells:
+	// only the background is replaced.
+	if float64(changed) > motionLightFrac*float64(len(f)) || float64(all) > motionLightCell*gridW*gridH {
+		for i, v := range f {
+			d.bg[i] = float32(v)
+		}
+		d.wasOn = [gridW * gridH]bool{}
+		return Grid{}, 0
+	}
+	for c := range on {
 		noisy := d.noisy[c] || d.solo[c] >= soloLimit
 		d.cellAct[c] += (b2f(on[c]) - d.cellAct[c]) * act
 		if a := d.cellAct[c]; a > noisyCell {
@@ -219,12 +229,6 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 		}
 	}
 	d.wasOn = on
-	if float64(changed) > motionLightFrac*float64(len(f)) || float64(all) > motionLightCell*gridW*gridH {
-		for i, v := range f { // take the new lighting as the background at once
-			d.bg[i] = float32(v)
-		}
-		return Grid{}, 0
-	}
 	if t.Sub(d.firstAt) < motionWarmup {
 		return Grid{}, 0
 	}
