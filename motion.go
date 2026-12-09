@@ -55,9 +55,12 @@ const (
 	// digit, not someone: such starts are counted per cell, fading over
 	// soloFade, and from the second one within about 20 minutes the cell is
 	// left out (soloLimit). Someone moving lights several cells, and
-	// different ones over time.
+	// different ones over time; a small or distant one moving cell by cell
+	// enters a cell next to one that moved within soloNear, which does not
+	// count as starting on its own.
 	soloFade  = 30 * time.Minute
 	soloLimit = 1.5
+	soloNear  = 2 * time.Second
 	// For this long after the analyzer starts it only learns the scene
 	// (background and noisy cells) and reports nothing.
 	motionWarmup = 15 * time.Second
@@ -123,12 +126,13 @@ type detector struct {
 	confirm int // pictures in a row with motion that start an event
 
 	bg      []float32
-	cellAct [gridW * gridH]float32 // how often each cell differed lately, 0..1
-	noisy   [gridW * gridH]bool    // cells left out as part of the scene
-	solo    [gridW * gridH]float64 // fading count of starts on its own
-	wasOn   [gridW * gridH]bool    // the cell differed in the previous picture
-	firstAt time.Time              // time of the first picture
-	lastAt  time.Time              // time of the previous picture
+	cellAct [gridW * gridH]float32   // how often each cell differed lately, 0..1
+	noisy   [gridW * gridH]bool      // cells left out as part of the scene
+	solo    [gridW * gridH]float64   // fading count of starts on its own
+	wasOn   [gridW * gridH]bool      // the cell differed in the previous picture
+	lastAny [gridW * gridH]time.Time // when the cell last differed, unless it flickers
+	firstAt time.Time                // time of the first picture
+	lastAt  time.Time                // time of the previous picture
 
 	run      int // pictures in a row with motion
 	runStart time.Time
@@ -197,6 +201,9 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 			d.noisy[c] = false
 		}
 		d.solo[c] *= fade
+		if on[c] && !d.noisy[c] {
+			d.lastAny[c] = t
+		}
 		if on[c] && !noisy {
 			cells.set(c)
 			n++
@@ -204,7 +211,7 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 	}
 	if n == 1 { // one cell alone: count it if it just started
 		for c := range on {
-			if cells.has(c) && !d.wasOn[c] {
+			if cells.has(c) && !d.wasOn[c] && !d.nearMotion(c, t) {
 				if d.solo[c]++; d.solo[c] >= soloLimit {
 					cells, n = Grid{}, 0
 				}
@@ -222,6 +229,21 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 		return Grid{}, 0
 	}
 	return cells, n
+}
+
+// nearMotion tells whether a cell next to c differed within soloNear of t:
+// then motion has moved into c rather than started there on its own.
+func (d *detector) nearMotion(c int, t time.Time) bool {
+	x, y := c%gridW, c/gridW
+	for ny := max(0, y-1); ny <= min(gridH-1, y+1); ny++ {
+		for nx := max(0, x-1); nx <= min(gridW-1, x+1); nx++ {
+			nb := ny*gridW + nx
+			if nb != c && !d.lastAny[nb].IsZero() && t.Sub(d.lastAny[nb]) <= soloNear {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func b2f(b bool) float32 {

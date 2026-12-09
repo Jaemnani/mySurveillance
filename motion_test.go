@@ -265,3 +265,34 @@ func TestDetectorIgnoresRepeatedBlink(t *testing.T) {
 		t.Error("small object crossing not seen")
 	}
 }
+
+// A small or distant object crossing cell by cell along the same route,
+// again and again, is seen every time.
+func TestDetectorSeesRepeatedSmallCrossings(t *testing.T) {
+	s := &scene{rnd: rand.New(rand.NewSource(6)), square: 8}
+	d := newDetector(sensitivities["high"], 2)
+	t0 := time.Now()
+	var evs []MotionEvent
+	n := 0
+	feed := func(x, y int) { evs = append(evs, d.feed(s.frame(x, y), t0.Add(time.Duration(n)*frameGap))...); n++ }
+	for k := 0; k < 100; k++ { // warm-up
+		feed(-1, 0)
+	}
+	seen := 0
+	for pass := 0; pass < 10; pass++ { // a crossing every minute
+		before := len(evs)
+		for x := 20; x <= 130; x += 10 {
+			feed(x, 60)
+			feed(x, 60)
+		}
+		for n%(60*motionFPS) != 0 { // still until the next minute
+			feed(-1, 0)
+		}
+		if len(evs) > before {
+			seen++
+		}
+	}
+	if seen != 10 {
+		t.Errorf("seen %d of 10 crossings", seen)
+	}
+}
