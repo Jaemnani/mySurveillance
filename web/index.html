@@ -769,16 +769,23 @@ $('tl').addEventListener('wheel', e => {
 const zoomAtClock = f => () => { const inView = T >= tlStart && T <= tlStart + tlSpan; zoomTimeline(f, inView ? (T - tlStart) / tlSpan : 0.5); };
 $('zIn').onclick = zoomAtClock(0.5); $('zOut').onclick = zoomAtClock(2);
 const jump = ms => () => seek(T + ms);
-// Previous / next motion on any camera on screen, looking back up to 7 days.
-// Jumps land 3 s before the event, so "current" is taken as 3 s ahead.
+// Previous / next motion on any camera on screen, looking back as far as the
+// oldest recording and forward up to now, 30 days per request (the server
+// reads at most 31). Jumps land 3 s before the event, so "current" is taken
+// as 3 s ahead.
 async function gotoEvent(dir) {
   const shown = [...new Set(cells.map(c => c.cam).filter(Boolean))];
   if (!shown.length) return;
   const at = (mode === 'live' ? Date.now() : T) + 3000, now = Date.now();
-  const from = dir < 0 ? at - 7 * DAY : at, to = dir < 0 ? at : now + 1000;
-  const lists = await Promise.all(shown.map(cam => api('events' + rangeQuery(cam, from, to)).then(r => r.events, () => [])));
-  const starts = lists.flat().map(x => Date.parse(x.start)).filter(t => dir < 0 ? t < at - 1000 : t > at + 500);
-  if (!starts.length) { toast(dir < 0 ? '최근 7일 동안 이전 움직임이 없습니다.' : '이후 움직임이 없습니다.'); return; }
+  const find = async (from, to) => (await Promise.all(shown.map(cam => api('events' + rangeQuery(cam, from, to)).then(r => r.events))))
+    .flat().map(x => Date.parse(x.start)).filter(t => dir < 0 ? t < at - 1000 : t > at + 500);
+  const oldest = status && status.storage.oldest ? Date.parse(status.storage.oldest) - DAY : at - 365 * DAY;
+  let starts = [];
+  try {
+    if (dir < 0) for (let to = at; to > oldest && !starts.length; to -= 30 * DAY) starts = await find(Math.max(oldest, to - 30 * DAY), to);
+    else for (let from = at; from < now && !starts.length; from += 30 * DAY) starts = await find(from, Math.min(now + 1000, from + 30 * DAY));
+  } catch (e) { toast('움직임 기록을 불러오지 못했습니다: ' + e.message); return; }
+  if (!starts.length) { toast(dir < 0 ? '이전 움직임이 없습니다.' : '이후 움직임이 없습니다.'); return; }
   seek((dir < 0 ? Math.max(...starts) : Math.min(...starts)) - 3000);
 }
 $('bEvPrev').onclick = () => gotoEvent(-1); $('bEvNext').onclick = () => gotoEvent(1);
