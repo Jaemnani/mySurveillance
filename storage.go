@@ -175,6 +175,13 @@ func (s *Storage) enforce(cfg Config) {
 	if deleted > 0 {
 		log.Printf("저장 용량 확보: 오래된 녹화 %d개 삭제", deleted)
 	}
+	oldest := map[string]time.Time{}
+	for _, r := range all { // sorted, so the first one seen is the oldest
+		if _, ok := oldest[r.Camera]; !ok {
+			oldest[r.Camera] = r.Start
+		}
+	}
+	pruneEvents(cfg.StorageDir, oldest, now)
 
 	st := StorageStatus{UsedBytes: used, MaxBytes: maxBytes, DiskFreeBytes: free, DiskTotalBytes: total, ReserveBytes: minFree, Files: len(all),
 		LimitBy: "size", MaxDays: cfg.MaxDays, BytesPerDay: perDay, CamerasMeasured: len(perCam), PerCamera: perCam}
