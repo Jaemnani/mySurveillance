@@ -34,6 +34,9 @@ type Camera struct {
 	Width     int  `json:"width,omitempty"`
 	Height    int  `json:"height,omitempty"`
 	FPS       int  `json:"fps,omitempty"`
+	// Motion is the motion detection sensitivity: low, medium (also when
+	// empty, so existing cameras get it) or high; off turns it off.
+	Motion string `json:"motion,omitempty"`
 }
 
 type Token struct {
@@ -170,6 +173,9 @@ func validateSettings(c *Config) error {
 		seen[cam.ID] = true
 		if cam.Width < 0 || cam.Height < 0 || cam.FPS < 0 || cam.FPS > 120 {
 			return fmt.Errorf("%s: 해상도/프레임 값이 올바르지 않습니다", cam.Name)
+		}
+		if _, ok := sensitivities[cam.Motion]; !ok && cam.Motion != "" && cam.Motion != "off" {
+			return fmt.Errorf("%s: 움직임 감지 설정이 올바르지 않습니다", cam.Name)
 		}
 		switch cam.Type {
 		case "usb":

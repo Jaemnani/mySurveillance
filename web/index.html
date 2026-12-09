@@ -870,6 +870,7 @@ let cams = [], devices = null, limitBy = 'days', usage = null;
 const openCams = new Set(), newCams = new Set(); // camera objects being edited / not saved yet
 const TYPES = {usb: 'USB 카메라 (이 컴퓨터에 연결)', rtsp: 'IP 카메라 / 폰 앱 (RTSP 주소)', http: '폰 앱 / 웹캠 (HTTP·MJPEG 주소)'};
 const CAMTYPE = {usb: 'USB', rtsp: 'IP 카메라', http: 'HTTP'};
+const MOTION = [['', '보통 (기본)'], ['high', '민감하게 (작은 움직임도)'], ['low', '둔하게 (큰 움직임만)'], ['off', '끄기']];
 const round1 = v => Math.floor(v * 10) / 10;
 // Recordings can never take more than what they use now plus the free space,
 // minus the space the disk must always keep.
@@ -967,7 +968,12 @@ function renderCams() {
     const checks = el('div', {className: 'row', style: 'margin-top:10px'},
       el('label', {className: 'fit'}, bind(el('input', {type: 'checkbox'}), cam, 'enabled', 'check'), ' 녹화 켜기'),
       el('label', {className: 'fit'}, bind(el('input', {type: 'checkbox'}), cam, 'audio', 'check'), ' 소리 포함'));
-    if (cam.type === 'rtsp') checks.append(el('label', {className: 'fit'}, bind(el('input', {type: 'checkbox'}), cam, 'transcode', 'check'), ' H.264로 변환 (폰에서 재생이 안 될 때)'));
+    if (cam.type === 'rtsp') {
+      checks.append(el('label', {className: 'fit'}, bind(el('input', {type: 'checkbox'}), cam, 'transcode', 'check'), ' H.264로 변환 (폰에서 재생이 안 될 때)'));
+      // Motion detection: changing it restarts only the analyzer, not the recording.
+      form.append(el('div', {className: 'row'}, field('움직임 감지 (타임라인에 표시)', bind(el('select', {},
+        ...MOTION.map(([v, t]) => el('option', {value: v, textContent: t}))), cam, 'motion'))));
+    }
     // Deleting takes two presses instead of a browser confirm box, which some
     // browsers silently suppress.
     const del = el('button', {className: 'danger', textContent: '삭제'});

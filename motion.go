@@ -304,8 +304,12 @@ func (m *MotionManager) Apply(cfg Config, ffmpeg string) {
 	want := map[string]motionSpec{}
 	if ffmpeg != "" {
 		for _, c := range cfg.Cameras {
-			if c.Enabled && len(motionSources(c)) > 0 {
-				want[c.ID] = motionSpec{c, cfg.StorageDir, ffmpeg, defaultSensitivity}
+			if c.Enabled && c.Motion != "off" && len(motionSources(c)) > 0 {
+				sens := c.Motion
+				if sens == "" {
+					sens = defaultSensitivity
+				}
+				want[c.ID] = motionSpec{c, cfg.StorageDir, ffmpeg, sens}
 			}
 		}
 	}
