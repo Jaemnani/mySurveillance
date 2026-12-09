@@ -41,6 +41,29 @@ const (
 	// scaled to the same speed in time.
 	bgRate       = 0.05
 	bgRateMoving = 0.01
+	// A cell that keeps differing is part of the scene, not motion: the
+	// camera's own clock overlay, a screen, leaves in the wind. cellActRate
+	// sets how fast each cell's share of differing pictures is followed
+	// (about 15 s). Above noisyCell the cell is left out until it falls
+	// below quietCell, which takes about 35 s of calm: the clock's minute
+	// digit differs for most of each minute and stays left out in between.
+	cellActRate = 0.013
+	noisyCell   = 0.5
+	quietCell   = 0.1
+	// A cell that starts moving on its own, the only one moving, again and
+	// again in the same place is a blinking light or the clock's minute
+	// digit, not someone: such starts are counted per cell, fading over
+	// soloFade, and from the second one within about 20 minutes the cell is
+	// left out (soloLimit). Someone moving lights several cells, and
+	// different ones over time; a small or distant one moving cell by cell
+	// enters a cell next to one that moved within soloNear, which does not
+	// count as starting on its own.
+	soloFade  = 30 * time.Minute
+	soloLimit = 1.5
+	soloNear  = 2 * time.Second
+	// For this long after the analyzer starts it only learns the scene
+	// (background and noisy cells) and reports nothing.
+	motionWarmup = 15 * time.Second
 )
 
 // sensitivity sets what counts as motion.
@@ -102,8 +125,14 @@ type detector struct {
 	sens    sensitivity
 	confirm int // pictures in a row with motion that start an event
 
-	bg     []float32
-	lastAt time.Time // time of the previous picture
+	bg      []float32
+	cellAct [gridW * gridH]float32   // how often each cell differed lately, 0..1
+	noisy   [gridW * gridH]bool      // cells left out as part of the scene
+	solo    [gridW * gridH]float64   // fading count of starts on its own
+	wasOn   [gridW * gridH]bool      // the cell differed in the previous picture
+	lastAny [gridW * gridH]time.Time // when the cell last differed, unless it flickers
+	firstAt time.Time                // time of the first picture
+	lastAt  time.Time                // time of the previous picture
 
 	run      int // pictures in a row with motion
 	runStart time.Time
@@ -129,6 +158,7 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 	dt := t.Sub(d.lastAt)
 	d.lastAt = t
 	if d.bg == nil {
+		d.firstAt = t
 		d.bg = make([]float32, len(f))
 		for i, v := range f {
 			d.bg[i] = float32(v)
@@ -154,19 +184,77 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 		}
 	}
 	need := d.sens.cellFrac * float64(motionW/gridW*motionH/gridH)
+	act := rateFor(cellActRate, dt)
+	fade := math.Exp(-dt.Seconds() / soloFade.Seconds())
+	all := 0 // differing cells, noisy ones included
+	var on [gridW * gridH]bool
 	for c, k := range counts {
-		if float64(k) >= need {
+		if on[c] = float64(k) >= need; on[c] {
+			all++
+		}
+	}
+	// A lighting change is no motion and teaches nothing about the cells:
+	// only the background is replaced.
+	if float64(changed) > motionLightFrac*float64(len(f)) || float64(all) > motionLightCell*gridW*gridH {
+		for i, v := range f {
+			d.bg[i] = float32(v)
+		}
+		d.wasOn = [gridW * gridH]bool{}
+		return Grid{}, 0
+	}
+	for c := range on {
+		noisy := d.noisy[c] || d.solo[c] >= soloLimit
+		d.cellAct[c] += (b2f(on[c]) - d.cellAct[c]) * act
+		if a := d.cellAct[c]; a > noisyCell {
+			d.noisy[c] = true
+		} else if a < quietCell {
+			d.noisy[c] = false
+		}
+		d.solo[c] *= fade
+		if on[c] && !d.noisy[c] {
+			d.lastAny[c] = t
+		}
+		if on[c] && !noisy {
 			cells.set(c)
 			n++
 		}
 	}
-	if float64(changed) > motionLightFrac*float64(len(f)) || float64(n) > motionLightCell*gridW*gridH {
-		for i, v := range f { // take the new lighting as the background at once
-			d.bg[i] = float32(v)
+	if n == 1 { // one cell alone: count it if it just started
+		for c := range on {
+			if cells.has(c) && !d.wasOn[c] && !d.nearMotion(c, t) {
+				if d.solo[c]++; d.solo[c] >= soloLimit {
+					cells, n = Grid{}, 0
+				}
+			}
 		}
+	}
+	d.wasOn = on
+	if t.Sub(d.firstAt) < motionWarmup {
 		return Grid{}, 0
 	}
 	return cells, n
+}
+
+// nearMotion tells whether a cell next to c differed within soloNear of t:
+// then motion has moved into c rather than started there on its own.
+func (d *detector) nearMotion(c int, t time.Time) bool {
+	x, y := c%gridW, c/gridW
+	for ny := max(0, y-1); ny <= min(gridH-1, y+1); ny++ {
+		for nx := max(0, x-1); nx <= min(gridW-1, x+1); nx++ {
+			nb := ny*gridW + nx
+			if nb != c && !d.lastAny[nb].IsZero() && t.Sub(d.lastAny[nb]) <= soloNear {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func b2f(b bool) float32 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // feed processes one picture of motionW x motionH gray bytes taken at t.
