@@ -438,10 +438,9 @@ func (a *App) handlePutTunnel(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	cfg := a.Config()
-	token, host := cfg.TunnelToken, cfg.TunnelHost
+	var token, host string
 	if req.Token != nil {
-		token, host = strings.TrimSpace(*req.Token), ""
+		token = strings.TrimSpace(*req.Token)
 		if req.Host != nil {
 			host = strings.ToLower(strings.TrimSpace(*req.Host))
 		}
@@ -472,15 +471,18 @@ func (a *App) handlePutTunnel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Update also applies the tunnel, in the same order as the saved settings.
 	err := a.Update(func(c *Config) error {
-		c.Tunnel, c.TunnelToken, c.TunnelHost = req.Enabled, token, host
+		c.Tunnel = req.Enabled
+		if req.Token != nil { // otherwise keep the address set up before
+			c.TunnelToken, c.TunnelHost = token, host
+		}
 		return nil
 	})
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	a.tunnel.Apply(req.Enabled, token, host)
 	writeJSON(w, 200, a.tunnelStatus())
 }
 

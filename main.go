@@ -43,11 +43,13 @@ func (a *App) Config() Config {
 	return a.cfg.clone()
 }
 
-// Update changes the config, persists it and re-applies it to the recorders.
+// Update changes the config, persists it and re-applies it to the recorders
+// and the tunnel.
 //
 // Whole updates run one at a time: applying to the recorders can take seconds
 // (ffmpeg is stopped gracefully), and two overlapping updates must not apply
-// their snapshots out of order. Readers of Config are not blocked meanwhile.
+// their snapshots out of order; a late one could otherwise reopen the tunnel
+// after it was turned off. Readers of Config are not blocked meanwhile.
 func (a *App) Update(fn func(*Config) error) error {
 	a.updMu.Lock()
 	defer a.updMu.Unlock()
@@ -64,6 +66,7 @@ func (a *App) Update(fn func(*Config) error) error {
 	a.cfg = next
 	a.mu.Unlock()
 	a.mgr.Apply(next.clone(), a.ffmpeg)
+	a.tunnel.Apply(next.Tunnel, next.TunnelToken, next.TunnelHost)
 	return nil
 }
 
