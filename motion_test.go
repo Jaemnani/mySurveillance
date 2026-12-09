@@ -223,3 +223,45 @@ func TestDetectorIgnoresClockOverlay(t *testing.T) {
 		t.Fatalf("walking past not seen: %+v", evs)
 	}
 }
+
+// A small light that blinks briefly now and then in one spot (or a clock
+// digit that differs only for a moment after it changes) is left out from
+// its second blink on, while a small object crossing a few cells is seen.
+func TestDetectorIgnoresRepeatedBlink(t *testing.T) {
+	s := &scene{rnd: rand.New(rand.NewSource(5)), square: 8}
+	d := newDetector(sensitivities["high"], 2)
+	t0 := time.Now()
+	var evs []MotionEvent
+	n := 0
+	feed := func(x, y int) { evs = append(evs, d.feed(s.frame(x, y), t0.Add(time.Duration(n)*frameGap))...); n++ }
+	for ; n < 100; n++ { // warm-up
+		feed(-1, 0)
+		n--
+	}
+	blinks := 0
+	for b := 0; b < 20; b++ { // 20 minutes: a 2 s blink every minute
+		before := len(evs)
+		for k := 0; k < 10; k++ {
+			feed(141, 1)
+		}
+		for k := 0; k < 290; k++ {
+			feed(-1, 0)
+		}
+		if len(evs) > before {
+			blinks++
+		}
+	}
+	if blinks > 1 {
+		t.Errorf("%d of 20 blinks reported, want at most the first", blinks)
+	}
+	before := len(evs)
+	for k := 0; k < 12; k++ { // a small object crosses the picture
+		feed(20+10*k, 80)
+	}
+	for k := 0; k < 40; k++ {
+		feed(-1, 0)
+	}
+	if len(evs) == before {
+		t.Error("small object crossing not seen")
+	}
+}

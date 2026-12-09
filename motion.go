@@ -50,6 +50,14 @@ const (
 	cellActRate = 0.013
 	noisyCell   = 0.5
 	quietCell   = 0.1
+	// A cell that starts moving on its own, the only one moving, again and
+	// again in the same place is a blinking light or the clock's minute
+	// digit, not someone: such starts are counted per cell, fading over
+	// soloFade, and from the second one within about 20 minutes the cell is
+	// left out (soloLimit). Someone moving lights several cells, and
+	// different ones over time.
+	soloFade  = 30 * time.Minute
+	soloLimit = 1.5
 	// For this long after the analyzer starts it only learns the scene
 	// (background and noisy cells) and reports nothing.
 	motionWarmup = 15 * time.Second
@@ -117,6 +125,8 @@ type detector struct {
 	bg      []float32
 	cellAct [gridW * gridH]float32 // how often each cell differed lately, 0..1
 	noisy   [gridW * gridH]bool    // cells left out as part of the scene
+	solo    [gridW * gridH]float64 // fading count of starts on its own
+	wasOn   [gridW * gridH]bool    // the cell differed in the previous picture
 	firstAt time.Time              // time of the first picture
 	lastAt  time.Time              // time of the previous picture
 
@@ -171,24 +181,37 @@ func (d *detector) analyze(f []byte, t time.Time) (cells Grid, n int) {
 	}
 	need := d.sens.cellFrac * float64(motionW/gridW*motionH/gridH)
 	act := rateFor(cellActRate, dt)
+	fade := math.Exp(-dt.Seconds() / soloFade.Seconds())
 	all := 0 // differing cells, noisy ones included
+	var on [gridW * gridH]bool
 	for c, k := range counts {
-		on := float64(k) >= need
-		if on {
+		on[c] = float64(k) >= need
+		if on[c] {
 			all++
 		}
-		noisy := d.noisy[c]
-		d.cellAct[c] += (b2f(on) - d.cellAct[c]) * act
+		noisy := d.noisy[c] || d.solo[c] >= soloLimit
+		d.cellAct[c] += (b2f(on[c]) - d.cellAct[c]) * act
 		if a := d.cellAct[c]; a > noisyCell {
 			d.noisy[c] = true
 		} else if a < quietCell {
 			d.noisy[c] = false
 		}
-		if on && !noisy {
+		d.solo[c] *= fade
+		if on[c] && !noisy {
 			cells.set(c)
 			n++
 		}
 	}
+	if n == 1 { // one cell alone: count it if it just started
+		for c := range on {
+			if cells.has(c) && !d.wasOn[c] {
+				if d.solo[c]++; d.solo[c] >= soloLimit {
+					cells, n = Grid{}, 0
+				}
+			}
+		}
+	}
+	d.wasOn = on
 	if float64(changed) > motionLightFrac*float64(len(f)) || float64(all) > motionLightCell*gridW*gridH {
 		for i, v := range f { // take the new lighting as the background at once
 			d.bg[i] = float32(v)
