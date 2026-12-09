@@ -113,9 +113,10 @@ func dayOf(t time.Time) time.Time {
 }
 
 // pruneEvents deletes the event files of days before each camera's oldest
-// recording: without the video they would only point at nothing. oldest
-// has the start of the oldest remaining recording per camera; a camera
-// without recordings keeps only today's events.
+// recording: without the video they would only point at nothing. The day
+// before is kept too, since an event filed there may run past midnight into
+// the video. oldest has the start of the oldest remaining recording per
+// camera; a camera without recordings keeps today's and yesterday's events.
 func pruneEvents(storageDir string, oldest map[string]time.Time, now time.Time) (deleted int) {
 	root := filepath.Join(storageDir, eventsSubdir)
 	cams, err := os.ReadDir(root)
@@ -130,6 +131,7 @@ func pruneEvents(storageDir string, oldest map[string]time.Time, now time.Time) 
 		if t, ok := oldest[c.Name()]; ok {
 			keepFrom = dayOf(t)
 		}
+		keepFrom = keepFrom.AddDate(0, 0, -1)
 		files, _ := os.ReadDir(filepath.Join(root, c.Name()))
 		for _, f := range files {
 			m := eventFileRe.FindStringSubmatch(f.Name())

@@ -74,13 +74,15 @@ func TestPruneEvents(t *testing.T) {
 		os.WriteFile(p, []byte("{}\n"), 0o644)
 		return p
 	}
-	a6, a8, a9 := touch("cam-a", "20261206"), touch("cam-a", "20261208"), touch("cam-a", "20261209")
-	b8, b9 := touch("cam-b", "20261208"), touch("cam-b", "20261209")
-	oldest := map[string]time.Time{"cam-a": time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)}
+	a6, a7, a8 := touch("cam-a", "20261206"), touch("cam-a", "20261207"), touch("cam-a", "20261208")
+	b7, b8, b9 := touch("cam-b", "20261207"), touch("cam-b", "20261208"), touch("cam-b", "20261209")
+	// cam-a's oldest video starts just after midnight: an event filed the
+	// day before may run into it, so that day stays
+	oldest := map[string]time.Time{"cam-a": time.Date(2026, 12, 8, 0, 0, 5, 0, time.Local)}
 	if n := pruneEvents(dir, oldest, now); n != 2 {
 		t.Errorf("deleted %d, want 2", n)
 	}
-	for p, keep := range map[string]bool{a6: false, a8: true, a9: true, b8: false, b9: true} {
+	for p, keep := range map[string]bool{a6: false, a7: true, a8: true, b7: false, b8: true, b9: true} {
 		if _, err := os.Stat(p); (err == nil) != keep {
 			t.Errorf("%s kept=%v, want %v", p, err == nil, keep)
 		}
