@@ -5,6 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#11151c">
 <title>mySurveillance</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="CCTV">
 <style>
 :root{--bg:#0c0e12;--panel:#13161b;--raise:#1c2027;--line:#252a33;--text:#e7e9ee;--dim:#8a92a0;--accent:#4f8cff;--ok:#3ecf8e;--bad:#f0494f;--warn:#f0b03a;--mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
 *{box-sizing:border-box}
@@ -56,6 +61,7 @@ h3{margin:0 0 8px;font-size:16px}
 .cell{position:relative;background:#05070a;overflow:hidden;min-width:0;min-height:0}
 .cell.big{grid-column:span 2;grid-row:span 2}
 .cell video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;transform-origin:0 0}
+.cell{touch-action:none} /* pinch zooms the picture, not the page */
 .cell.zoomed{cursor:grab}.cell.zoomed:active{cursor:grabbing}
 #grid.cover .cell video{object-fit:cover}
 #grid.solo .cell{display:none}
@@ -134,6 +140,9 @@ dialog{background:var(--bg);color:var(--text);border:1px solid var(--line);borde
 dialog[open]{display:flex;flex-direction:column}
 dialog::backdrop{background:#000a}
 #setBody{padding:14px;overflow:auto;flex:1;min-height:0}
+.extRow{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
+#extQR{background:#fff;border-radius:10px;padding:6px;flex:none}
+#extURL{display:block;word-break:break-all;font:13px var(--mono);color:var(--accent)}
 #setHead,#setFoot{display:flex;align-items:center;gap:8px;padding:10px 14px;background:var(--panel)}
 #setHead{border-bottom:1px solid var(--line)}#setFoot{border-top:1px solid var(--line);justify-content:flex-end}
 #setHead b{flex:1;font-size:16px}
@@ -145,6 +154,36 @@ dialog::backdrop{background:#000a}
 .badge{font-size:12px;border:1px solid var(--warn);color:var(--warn);border-radius:6px;padding:0 6px;margin-left:6px}
 .found{padding:10px 4px;border-top:1px solid var(--line)}
 @media (max-width:640px){#chipStore .meter{display:none}.brand span{display:none}}
+
+/* phones: nothing may be wider than the screen, and the page itself never
+   scrolls (only the settings panel does). Hiding just overflow-x made the
+   page scroll vertically, which left it shifted down after rotating. */
+html,body{max-width:100%;overflow:hidden;overscroll-behavior:none}
+body{position:fixed;inset:0}
+#top{padding-top:env(safe-area-inset-top);height:calc(48px + env(safe-area-inset-top));padding-left:max(14px,env(safe-area-inset-left));padding-right:max(10px,env(safe-area-inset-right))}
+#top .chip{min-width:0;flex-shrink:1;overflow:hidden}
+#top .chip>span{overflow:hidden;text-overflow:ellipsis}
+.cell .edit select{flex:1;min-width:0;width:auto}
+@media (max-width:560px){
+  #top{gap:6px;padding-left:max(10px,env(safe-area-inset-left))}
+  .brand{display:none}
+  #layoutBar{gap:6px}
+  #layoutBar .dim{display:none}
+  #layoutBar #layoutDone{margin-left:auto}
+  .cell .tools button:not(.unzoom),.cell .tools a{display:none}
+  #bar{padding-left:max(8px,env(safe-area-inset-left));padding-right:max(8px,env(safe-area-inset-right))}
+  #ctl{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
+  #ctl .left{order:1;flex:1 1 auto}
+  #ctl .right{order:2;flex:0 0 auto;gap:4px}
+  #ctl .mid{order:3;flex:1 1 100%;justify-content:center}
+  #rate{display:none}
+  .seg span{min-width:46px}
+  #cal{position:fixed;left:50%;right:auto;bottom:calc(150px + env(safe-area-inset-bottom));transform:translateX(-50%);width:min(292px,calc(100vw - 16px))}
+  input,select{font-size:16px} /* below 16px iOS zooms the page on focus */
+  dialog{width:100vw;max-width:100vw;max-height:100dvh;height:100dvh;border-radius:0;border:0;margin:0}
+  #setHead{padding-top:calc(10px + env(safe-area-inset-top))}
+  #setFoot{padding-bottom:calc(10px + env(safe-area-inset-bottom))}
+}
 </style>
 </head>
 <body>
@@ -230,6 +269,32 @@ dialog::backdrop{background:#000a}
         <div id="scanList"></div>
       </div>
       <div id="camList" style="margin-top:10px"></div>
+    </div>
+    <div class="card" id="extCard">
+      <div class="row">
+        <h3 style="margin:0;flex:1">외부 접속 (휴대폰)</h3>
+        <input id="extPw" type="password" placeholder="비밀번호 확인" autocomplete="current-password" style="width:150px">
+        <button id="extBtn">켜기</button>
+      </div>
+      <p class="dim" id="extState" style="margin:8px 0 0"></p>
+      <div id="extOn" class="hide" style="margin-top:10px">
+        <div class="extRow"><img id="extQR" alt="외부 접속 주소 QR 코드" width="148" height="148">
+          <div style="flex:1;min-width:0">
+            <a id="extURL" target="_blank" rel="noopener"></a>
+            <button id="extCopy" style="margin-top:8px">주소 복사</button>
+            <p class="dim" style="margin:8px 0 0">휴대폰 카메라로 QR을 찍어 여세요. 주소는 다시 켤 때마다 바뀝니다.</p>
+          </div>
+        </div>
+      </div>
+      <p class="dim" id="extMode" style="margin:10px 0 0"></p>
+      <details id="extFixed" style="margin-top:8px">
+        <summary class="dim" style="cursor:pointer">고정 주소 설정 (내 도메인)</summary>
+        <p class="dim" style="margin:8px 0">Cloudflare에 연결된 도메인의 터널 토큰을 넣으면 주소가 바뀌지 않아, 휴대폰 홈 화면에 한 번 추가해 두고 계속 쓸 수 있습니다.</p>
+        <label for="extHost">주소</label><input id="extHost" placeholder="cctv.example.com" autocapitalize="off" spellcheck="false">
+        <label for="extToken">터널 토큰</label><input id="extToken" type="password" placeholder="cloudflared tunnel token 으로 받은 값" autocomplete="off">
+        <label for="extPw2">비밀번호 확인</label><input id="extPw2" type="password" autocomplete="current-password">
+        <div class="row" style="margin-top:10px"><button class="primary" id="extFixSave">고정 주소 저장</button><button id="extFixClear">임시 주소로 되돌리기</button></div>
+      </details>
     </div>
     <div class="card">
       <h3>비밀번호 변경</h3>
@@ -318,9 +383,13 @@ function saveLayout() { try { localStorage.setItem('ms_layout', JSON.stringify(l
 function normalizeLayout() {
   const ids = status ? status.cameras.map(c => c.id) : [];
   if (layout.auto) {
-    const n = Math.max(1, ids.length), portrait = innerHeight > innerWidth * 1.1;
-    layout.cols = portrait ? (n <= 3 ? 1 : 2) : Math.ceil(Math.sqrt(n));
-    layout.rows = Math.ceil(n / layout.cols);
+    // Rows are cols or cols+1: 1 → 1x1, 2 → 1x2, 3-4 → 2x2, 5-6 → 2x3,
+    // 7-9 → 3x3, 10-12 → 3x4 (cols x rows).
+    const n = Math.max(1, ids.length);
+    let c = 1;
+    while (c * (c + 1) < n) c++;
+    layout.cols = c;
+    layout.rows = Math.ceil(n / c);
     layout.cells = ids.map(id => ({cam: id}));
   }
   layout.cols = Math.min(6, Math.max(1, layout.cols | 0)); layout.rows = Math.min(6, Math.max(1, layout.rows | 0));
@@ -352,7 +421,7 @@ function buildGrid() {
     mute.onclick = e => { e.stopPropagation(); video.muted = !video.muted; mute.textContent = video.muted ? '소리 꺼짐' : '소리 켜짐'; };
     const dl = el('a', {textContent: '내려받기', className: 'hide', title: '지금 보고 있는 구간의 녹화 파일'});
     dl.onclick = e => e.stopPropagation();
-    const unzoom = el('button', {textContent: '확대 해제', className: 'hide'});
+    const unzoom = el('button', {textContent: '확대 해제', className: 'unzoom hide'});
     const sel = el('select', {}, el('option', {value: '', textContent: '(비움)'}), ...(status ? status.cameras : []).map(c => el('option', {value: c.id, textContent: c.name})));
     sel.value = lc.cam;
     sel.onchange = () => { layout.auto = false; layout.cells[i].cam = sel.value; saveLayout(); buildGrid(); };
@@ -360,7 +429,26 @@ function buildGrid() {
     big.onclick = () => { layout.auto = false; layout.cells[i].big = !lc.big; saveLayout(); buildGrid(); };
     const box = el('div', {className: 'cell' + (lc.big ? ' big' : '')}, video, msg, tag,
       el('div', {className: 'tools'}, unzoom, dl, mute), el('div', {className: 'edit'}, sel, big));
-    box.ondblclick = e => { if (editing || e.target.closest('.tools')) return; solo = solo === i ? -1 : i; g.classList.toggle('solo', solo >= 0); cells.forEach((c, j) => c.box.classList.toggle('solo', j === solo)); };
+    const toggleSolo = () => { solo = solo === i ? -1 : i; g.classList.toggle('solo', solo >= 0); cells.forEach((c, j) => c.box.classList.toggle('solo', j === solo)); };
+    // Touch screens get no reliable dblclick (and .cell has touch-action:none),
+    // so a double tap is detected here: two short, still taps close together.
+    let tap = null, lastTap = null, touchAt = 0;
+    box.addEventListener('pointerdown', e => {
+      if (e.pointerType !== 'touch') return;
+      touchAt = Date.now();
+      tap = e.isPrimary && !editing && !e.target.closest('.tools,.edit') ? {x: e.clientX, y: e.clientY, t: touchAt} : null;
+    });
+    box.addEventListener('pointermove', e => {
+      if (tap && e.isPrimary && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 12) tap = null;
+    });
+    box.addEventListener('pointerup', e => {
+      if (e.pointerType !== 'touch' || !e.isPrimary) return;
+      const now = Date.now(), t = tap; tap = null;
+      if (!t || now - t.t > 300) { lastTap = null; return; }
+      if (lastTap && now - lastTap.t < 350 && Math.hypot(t.x - lastTap.x, t.y - lastTap.y) < 40) { lastTap = null; toggleSolo(); }
+      else lastTap = {x: t.x, y: t.y, t: now};
+    });
+    box.ondblclick = e => { if (editing || e.target.closest('.tools') || Date.now() - touchAt < 800) return; toggleSolo(); };
     const cell = {cam: lc.cam, box, video, tag, msg, dl, hls: null, key: '', rec: null, loadedEnd: 0, retryAt: 0};
     // Wheel zooms the picture around the pointer; dragging moves it while zoomed.
     let z = 1, px = 0, py = 0, drag = null;
@@ -378,12 +466,38 @@ function buildGrid() {
       if (nz < 1.02) nz = 1;
       px = x - (x - px) * nz / z; py = y - (y - py) * nz / z; z = nz; place();
     }, {passive: false});
-    box.onpointerdown = e => {
-      if (z <= 1 || e.button !== 0 || e.target.closest('.tools,.edit')) return;
-      drag = {x: e.clientX - px, y: e.clientY - py}; box.setPointerCapture(e.pointerId);
+    // One finger (or the mouse) moves a zoomed picture; two fingers pinch-zoom.
+    const pts = new Map();
+    let pinch = null;
+    const startPinch = () => {
+      const [a, b] = [...pts.values()], r = box.getBoundingClientRect();
+      pinch = {d: Math.hypot(a.x - b.x, a.y - b.y) || 1, z, mx: (a.x + b.x) / 2 - r.left, my: (a.y + b.y) / 2 - r.top, px, py};
+      drag = null;
     };
-    box.onpointermove = e => { if (drag) { px = e.clientX - drag.x; py = e.clientY - drag.y; place(); } };
-    box.onpointerup = box.onpointercancel = () => { drag = null; };
+    box.onpointerdown = e => {
+      if (editing || !cell.cam || e.button !== 0 || e.target.closest('.tools,.edit')) return;
+      pts.set(e.pointerId, {x: e.clientX, y: e.clientY});
+      box.setPointerCapture(e.pointerId);
+      if (pts.size === 2) startPinch();
+      else if (pts.size === 1 && z > 1) drag = {x: e.clientX - px, y: e.clientY - py};
+    };
+    box.onpointermove = e => {
+      if (!pts.has(e.pointerId)) return;
+      pts.set(e.pointerId, {x: e.clientX, y: e.clientY});
+      if (pinch && pts.size === 2) {
+        const [a, b] = [...pts.values()], r = box.getBoundingClientRect();
+        let nz = Math.min(8, Math.max(1, pinch.z * Math.hypot(a.x - b.x, a.y - b.y) / pinch.d));
+        if (nz < 1.02) nz = 1;
+        const mx = (a.x + b.x) / 2 - r.left, my = (a.y + b.y) / 2 - r.top;
+        px = mx - (pinch.mx - pinch.px) * nz / pinch.z; py = my - (pinch.my - pinch.py) * nz / pinch.z; z = nz; place();
+      } else if (drag) { px = e.clientX - drag.x; py = e.clientY - drag.y; place(); }
+    };
+    box.onpointerup = box.onpointercancel = e => {
+      pts.delete(e.pointerId);
+      if (pts.size < 2) pinch = null;
+      drag = null;
+      if (pts.size === 1 && z > 1) { const p = [...pts.values()][0]; drag = {x: p.x - px, y: p.y - py}; }
+    };
     unzoom.onclick = e => { e.stopPropagation(); z = 1; px = py = 0; place(); };
     cells.push(cell);
     return box;
@@ -402,7 +516,6 @@ $('colsDn').onclick = resize('cols', -1); $('colsUp').onclick = resize('cols', 1
 $('rowsDn').onclick = resize('rows', -1); $('rowsUp').onclick = resize('rows', 1);
 $('fitBtn').onclick = () => { layout.fit = layout.fit === 'cover' ? 'contain' : 'cover'; saveLayout(); buildGrid(); };
 $('autoBtn').onclick = () => { layout.auto = true; saveLayout(); buildGrid(); };
-addEventListener('resize', () => { if (layout.auto) { const c = layout.cols; normalizeLayout(); if (c !== layout.cols) buildGrid(); } });
 
 /* ---------- players ---------- */
 function unload(c) {
@@ -670,6 +783,11 @@ for (const [id, max] of [['calH', 23], ['calM', 59], ['calS', 59]]) {
 }
 addEventListener('pointerdown', e => { if (calOpen() && !e.target.closest('.pick')) closeCal(); });
 addEventListener('keydown', e => { if (e.key === 'Escape' && calOpen()) closeCal(); });
+// Phones can leave the window scrolled after rotating or closing the keyboard;
+// the screen is meant to stay pinned to the top.
+const pinTop = () => { if (scrollX || scrollY) scrollTo(0, 0); };
+for (const ev of ['resize', 'orientationchange', 'focusout']) addEventListener(ev, () => { pinTop(); setTimeout(pinTop, 300); });
+if (window.visualViewport) visualViewport.addEventListener('resize', pinTop);
 $('tl').addEventListener('pointermove', e => {
   const r = $('tl').getBoundingClientRect(), f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), d = new Date(tlStart + f * tlSpan), tip = $('tlTip');
   tip.textContent = (tlSpan > DAY ? (d.getMonth() + 1) + '/' + d.getDate() + ' ' : '') + hhmm(d) + ':' + pad(d.getSeconds());
@@ -722,6 +840,7 @@ async function openSettings() {
     cams = c.cameras || []; openCams.clear(); newCams.clear(); scanResult = null; $('scanBox').classList.add('hide');
     renderCams();
     $('setDlg').showModal();
+    pollTunnel();
     if (!devices) api('devices').then(d => { devices = d; renderCams(); }).catch(() => {});
   } catch (e) { toast(e.message); }
 }
@@ -894,6 +1013,78 @@ $('pwBtn').onclick = async () => {
   try { await api('password', 'POST', {current: $('pwCur').value, new: $('pwNew').value}); $('pwCur').value = $('pwNew').value = ''; toast('비밀번호를 변경했습니다.'); }
   catch (e) { toast(e.message); }
 };
+
+/* ---------- remote access (Cloudflare quick tunnel) ---------- */
+const TUN_STATE = {off: '꺼져 있습니다.', starting: '외부 주소를 만드는 중입니다…', on: '켜져 있습니다. 아래 주소로 어디서든 접속할 수 있습니다.', retrying: '연결이 끊겨 다시 시도하는 중입니다…'};
+let tun = null, tunTimer = 0, tunQR = '', extOffArmed = 0;
+function drawTunnel() {
+  if (extOffArmed) return; // keep the "press again" warning on screen
+  const t = tun || {state: 'off'};
+  $('extBtn').textContent = t.enabled ? '끄기' : '켜기';
+  $('extBtn').classList.toggle('primary', !t.enabled);
+  $('extBtn').disabled = !t.available && !t.enabled;
+  $('extPw').classList.toggle('hide', !!t.enabled || !t.available);
+  $('extState').textContent = !t.available && !t.enabled ? '이 컴퓨터에 cloudflared가 없어 쓸 수 없습니다. 최신 설치 파일로 다시 설치하세요.'
+    : (TUN_STATE[t.state] || '') + (t.error && t.state !== 'on' ? ' (' + t.error + ')' : '');
+  $('extOn').classList.toggle('hide', !t.url);
+  $('extMode').textContent = t.fixed
+    ? '고정 주소 ' + t.host + ' 를 씁니다. 재시작해도 주소가 그대로입니다. 켜려면 8자 이상 비밀번호가 필요합니다.'
+    : 'Cloudflare 무료 임시 터널을 씁니다. 공유기 설정은 필요 없지만 다시 켤 때마다 주소가 바뀝니다. 켜려면 8자 이상 비밀번호가 필요합니다.';
+  $('extFixClear').classList.toggle('hide', !t.fixed);
+  if (t.fixed && document.activeElement !== $('extHost')) $('extHost').value = t.host;
+  $('extOn').querySelector('p').textContent = t.fixed ? '휴대폰 카메라로 QR을 찍어 연 뒤, 공유 → "홈 화면에 추가"를 하면 앱처럼 쓸 수 있습니다.' : '휴대폰 카메라로 QR을 찍어 여세요. 주소는 다시 켤 때마다 바뀝니다.';
+  if (t.url) {
+    $('extURL').href = $('extURL').textContent = t.url;
+    if (tunQR !== t.url) { tunQR = t.url; $('extQR').src = '/api/v1/tunnel/qr.png?u=' + encodeURIComponent(t.url); }
+  }
+}
+async function pollTunnel() {
+  clearTimeout(tunTimer);
+  try { tun = await api('tunnel'); drawTunnel(); } catch {}
+  if ($('setDlg').open && tun && tun.enabled && tun.state !== 'on') tunTimer = setTimeout(pollTunnel, 1500);
+  else if ($('setDlg').open && tun && tun.state === 'on') tunTimer = setTimeout(pollTunnel, 15000);
+}
+// True when this page itself is being viewed through the tunnel, so turning
+// the tunnel off also cuts this page off and it can only be turned back on
+// from the computer at home.
+function viaTunnel() {
+  try { return !!(tun && tun.url) && location.origin === new URL(tun.url).origin; } catch { return false; }
+}
+$('extBtn').onclick = async () => {
+  const on = !(tun && tun.enabled);
+  const password = on ? $('extPw').value : '';
+  if (on && !password) { $('extPw').focus(); toast('외부 접속을 켜려면 비밀번호를 입력하세요.'); return; }
+  const remote = !on && viaTunnel();
+  if (remote && !extOffArmed) {
+    // Two presses instead of a confirm box, which some browsers suppress.
+    $('extBtn').textContent = '한 번 더 누르면 끕니다';
+    $('extState').textContent = '지금 이 외부 주소로 접속 중입니다. 끄면 이 화면도 바로 끊기고, 다시 켜려면 집 컴퓨터에서 http://localhost:8787 을 열어 켜야 합니다.';
+    extOffArmed = setTimeout(() => { extOffArmed = 0; drawTunnel(); }, 6000);
+    return;
+  }
+  clearTimeout(extOffArmed); extOffArmed = 0;
+  try { tun = await api('tunnel', 'PUT', {enabled: on, password}); $('extPw').value = ''; drawTunnel(); pollTunnel(); }
+  catch (e) {
+    // Through the tunnel the reply is usually lost because the tunnel closes first.
+    if (remote) { $('extState').textContent = '외부 접속을 껐습니다. 이 화면은 더 이상 연결되지 않습니다.'; return; }
+    toast(e.message);
+  }
+};
+async function saveFixed(clear) {
+  const body = {enabled: !!(tun && tun.enabled), password: $('extPw2').value,
+    host: clear ? '' : $('extHost').value.trim(), token: clear ? '' : $('extToken').value.trim()};
+  if (!body.password) { $('extPw2').focus(); toast('비밀번호를 입력하세요.'); return; }
+  if (!clear && (!body.host || !body.token)) { toast('주소와 터널 토큰을 모두 넣으세요.'); return; }
+  try {
+    tun = await api('tunnel', 'PUT', body);
+    $('extToken').value = $('extPw2').value = '';
+    toast(clear ? '임시 주소로 되돌렸습니다.' : '고정 주소를 저장했습니다.' + (tun.enabled ? '' : ' "켜기"를 누르면 연결됩니다.'));
+    drawTunnel(); pollTunnel();
+  } catch (e) { toast(e.message); }
+}
+$('extFixSave').onclick = () => saveFixed(false);
+$('extFixClear').onclick = () => saveFixed(true);
+$('extCopy').onclick =() => navigator.clipboard.writeText($('extURL').textContent).then(() => toast('주소를 복사했습니다.'), () => toast('복사하지 못했습니다.'));
 
 /* ---------- boot ---------- */
 async function start() {

@@ -19,3 +19,6 @@ var errNoAutostart = errors.New("이 운영체제의 자동 시작 설치는 아
 func runAsService(run func(ctx context.Context)) (bool, error) { return false, nil }
 func installAutostart(userMode bool, dataDir string) error     { return errNoAutostart }
 func uninstallAutostart() error                                { return errNoAutostart }
+func openBrowser(url string) error {
+	return errors.New("브라우저에서 직접 주소를 여세요: " + url)
+}

@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	pbkdfIter   = 210000
-	tokenTTL    = 90 * 24 * time.Hour
-	maxTokens   = 30
-	maxFailsMin = 10
+	pbkdfIter    = 210000
+	tokenTTL     = 90 * 24 * time.Hour
+	maxTokens    = 30
+	maxFailsMin  = 10
+	maxFailsHour = 30
 )
 
 func randomHex(n int) string {
@@ -62,16 +63,27 @@ type loginLimiter struct {
 	fails []time.Time
 }
 
+// blocked allows at most maxFailsMin failures a minute and maxFailsHour an
+// hour; past that, every login is refused until old failures age out.
 func (l *loginLimiter) blocked() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cut := time.Now().Add(-time.Minute)
+	now := time.Now()
 	i := 0
-	for i < len(l.fails) && l.fails[i].Before(cut) {
+	for i < len(l.fails) && now.Sub(l.fails[i]) > time.Hour {
 		i++
 	}
 	l.fails = l.fails[i:]
-	return len(l.fails) >= maxFailsMin
+	if len(l.fails) >= maxFailsHour {
+		return true
+	}
+	recent := 0
+	for _, t := range l.fails {
+		if now.Sub(t) <= time.Minute {
+			recent++
+		}
+	}
+	return recent >= maxFailsMin
 }
 
 func (l *loginLimiter) fail() {

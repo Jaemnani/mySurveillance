@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
@@ -13,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/skip2/go-qrcode"
 )
 
 //go:embed web
@@ -117,6 +120,9 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/discover", a.auth(a.handleDiscover))
 	mux.HandleFunc("POST /api/v1/discover/onvif", a.auth(a.handleONVIFStream))
 	mux.HandleFunc("GET /api/v1/recordings", a.auth(a.handleRecordings))
+	mux.HandleFunc("GET /api/v1/tunnel", a.auth(a.handleGetTunnel))
+	mux.HandleFunc("PUT /api/v1/tunnel", a.auth(a.handlePutTunnel))
+	mux.HandleFunc("GET /api/v1/tunnel/qr.png", a.auth(a.handleTunnelQR))
 	mux.HandleFunc("GET /rec/{cam}/{file}", a.auth(a.handleRecFile))
 	mux.HandleFunc("GET /live/{cam}/{file}", a.auth(a.handleLiveFile))
 
@@ -136,7 +142,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.limiter.blocked() {
-		writeErr(w, http.StatusTooManyRequests, "로그인 시도가 너무 많습니다. 1분 뒤 다시 시도하세요")
+		writeErr(w, http.StatusTooManyRequests, "로그인 시도가 너무 많습니다. 잠시 뒤 다시 시도하세요")
 		return
 	}
 	if !checkPassword(a.Config().PasswordHash, req.Password) {
@@ -195,6 +201,10 @@ func (a *App) handlePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.New) < 4 {
 		writeErr(w, 400, "새 비밀번호는 4자 이상이어야 합니다")
+		return
+	}
+	if len(req.New) < minRemotePassword && a.Config().Tunnel {
+		writeErr(w, 400, fmt.Sprintf("외부 접속이 켜져 있어 비밀번호는 %d자 이상이어야 합니다", minRemotePassword))
 		return
 	}
 	if a.limiter.blocked() || !checkPassword(a.Config().PasswordHash, req.Current) {
@@ -399,4 +409,98 @@ func (a *App) handleLiveFile(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	}
 	http.ServeFile(w, r, filepath.Join(a.Config().StorageDir, liveSubdir, cam, file))
+}
+
+// minRemotePassword is the shortest password allowed while the viewer is
+// reachable from the internet.
+const minRemotePassword = 8
+
+func (a *App) tunnelStatus() TunnelStatus {
+	if a.tunnel == nil {
+		return TunnelStatus{State: "off"}
+	}
+	return a.tunnel.Status()
+}
+
+func (a *App) handleGetTunnel(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, a.tunnelStatus())
+}
+
+func (a *App) handlePutTunnel(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled  bool   `json:"enabled"`
+		Password string `json:"password"`
+		// Fixed address (named tunnel). Sent only to change it; an empty
+		// token removes it. The token is never sent back.
+		Host  *string `json:"host"`
+		Token *string `json:"token"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	cfg := a.Config()
+	token, host := cfg.TunnelToken, cfg.TunnelHost
+	if req.Token != nil {
+		token, host = strings.TrimSpace(*req.Token), ""
+		if req.Host != nil {
+			host = strings.ToLower(strings.TrimSpace(*req.Host))
+		}
+		if token == "" {
+			host = ""
+		} else if !hostRe.MatchString(host) {
+			writeErr(w, 400, "고정 주소는 cctv.example.com 같은 도메인 이름이어야 합니다")
+			return
+		} else if !tokenRe.MatchString(token) {
+			writeErr(w, 400, "터널 토큰 형식이 올바르지 않습니다")
+			return
+		}
+	}
+	if req.Enabled || req.Token != nil {
+		if !a.tunnelStatus().Available {
+			writeErr(w, http.StatusServiceUnavailable, "cloudflared를 찾을 수 없어 외부 접속을 켤 수 없습니다")
+			return
+		}
+		// Opening to the internet is confirmed with the password, and a short
+		// one must be changed first.
+		if a.limiter.blocked() || !checkPassword(a.Config().PasswordHash, req.Password) {
+			a.limiter.fail()
+			writeErr(w, http.StatusForbidden, "비밀번호가 틀렸습니다")
+			return
+		}
+		if req.Enabled && len(req.Password) < minRemotePassword {
+			writeErr(w, 400, fmt.Sprintf("외부 접속을 켜려면 먼저 비밀번호를 %d자 이상으로 바꾸세요", minRemotePassword))
+			return
+		}
+	}
+	err := a.Update(func(c *Config) error {
+		c.Tunnel, c.TunnelToken, c.TunnelHost = req.Enabled, token, host
+		return nil
+	})
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	a.tunnel.Apply(req.Enabled, token, host)
+	writeJSON(w, 200, a.tunnelStatus())
+}
+
+var (
+	hostRe  = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
+	tokenRe = regexp.MustCompile(`^[A-Za-z0-9+/=_-]{40,1000}$`)
+)
+
+func (a *App) handleTunnelQR(w http.ResponseWriter, r *http.Request) {
+	st := a.tunnelStatus()
+	if st.URL == "" {
+		writeErr(w, 404, "외부 접속 주소가 아직 없습니다")
+		return
+	}
+	png, err := qrcode.Encode(st.URL, qrcode.Medium, 256)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write(png)
 }

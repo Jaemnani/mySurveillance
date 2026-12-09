@@ -58,7 +58,8 @@ RTSP 카메라는 원본 그대로 저장합니다(CPU 사용 거의 없음). �
 
 비밀번호 로그인은 기본이지만, 인터넷에 직접 노출할 때는 반드시 암호화(HTTPS)된 경로를 쓰세요.
 
-- **권장**: Tailscale 같은 사설망이나 Cloudflare Tunnel로 `http://localhost:8787` 을 연결 (공유기 포트 개방 불필요)
+- **권장**: 설정 → 외부 접속에서 Cloudflare Tunnel 켜기 (공유기 포트 개방 불필요). 임시 주소와 내 도메인 고정 주소 설정은 [docs/remote-access-setup.md](docs/remote-access-setup.md) 참고
+- Tailscale 같은 사설망으로 `http://localhost:8787` 을 연결해도 됩니다
 - 직접 HTTPS: `config.json` 의 `tlsCert`, `tlsKey` 에 인증서 파일 경로 지정
 - 같은 와이파이의 다른 기기에서 접속하려면 Windows 방화벽에서 8787 포트 인바운드를 허용해야 합니다.
 

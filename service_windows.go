@@ -122,6 +122,14 @@ func uninstallAutostart() error {
 		return nil // not installed as a service
 	}
 	defer s.Close()
-	s.Control(svc.Stop)
+	// Wait until it has really stopped, so an installer can replace the program file.
+	if st, err := s.Control(svc.Stop); err == nil {
+		for i := 0; i < 60 && st.State != svc.Stopped; i++ {
+			time.Sleep(250 * time.Millisecond)
+			if st, err = s.Query(); err != nil {
+				break
+			}
+		}
+	}
 	return s.Delete()
 }

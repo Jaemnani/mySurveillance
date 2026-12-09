@@ -36,6 +36,10 @@ func bindChildren() {
 	// the handle is intentionally kept open for the life of the process
 }
 
+func openBrowser(url string) error {
+	return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+}
+
 func hideConsole() {
 	hwnd, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow").Call()
 	if hwnd != 0 {
