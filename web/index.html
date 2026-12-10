@@ -672,11 +672,16 @@ function syncCell(c, now, rate) {
       v.playbackRate = 1; // from here on hls.js sets it, to catch up when behind
     }
     // Short waits keep the last picture without a message; a picture that
-    // stays frozen is opened anew at the newest moment.
-    if (v.currentTime !== c.lastT) { c.lastT = v.currentTime; c.moveAt = now; }
+    // stays frozen is opened anew at the newest moment, from the full stream
+    // for a while if the low-resolution one froze.
+    // (only time that plays counts: hls.js jumping ahead to catch up is not)
+    if (v.currentTime !== c.lastT) { c.lastT = v.currentTime; if (v.readyState >= 2 && !v.seeking) c.moveAt = now; }
     const frozen = c.key && !(v.paused && v.readyState >= 2) ? now - c.moveAt : 0;
     c.msg.textContent = frozen > 1500 ? '실시간 영상 불러오는 중…' : '';
-    if (frozen > 15000) { unload(c); c.retryAt = now; }
+    if (frozen > 15000) {
+      if (c.isSub) c.subBadUntil = now + 60000;
+      unload(c); c.retryAt = now;
+    }
     if (v.paused && v.readyState >= 2) v.play().catch(() => {});
     if (!c.hls) v.playbackRate = 1;
     return;
