@@ -3,7 +3,12 @@ package main
 import (
 	"context"
 	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -180,6 +185,75 @@ func TestMotionPipeline(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The substream is also copied out as a low-resolution live playlist, offered
+// only while it gets new segments; the keyframe fallback writes none.
+func TestMotionLiveSub(t *testing.T) {
+	srcs := motionSources(Camera{ID: "c", Type: "rtsp", URL: "rtsp://cam/x?channel=1&subtype=0"})
+	if len(srcs) != 2 || srcs[0].liveDir != "live-sub/c" || srcs[1].liveDir != "" {
+		t.Fatalf("sources %+v", srcs)
+	}
+	if strings.Contains(strings.Join(motionArgs(srcs[1]), " "), "hls") {
+		t.Fatal("keyframe source writes a live playlist")
+	}
+
+	ff := testFFmpeg(t)
+	dir := t.TempDir()
+	clip := filepath.Join(dir, "clip.mp4")
+	if out, err := exec.Command(ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=10:d=9",
+		"-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p", clip).CombinedOutput(); err != nil {
+		t.Skipf("no H.264 encoder: %v %s", err, out)
+	}
+	w := &motionWorker{spec: motionSpec{Cam: Camera{ID: "c"}, StorageDir: dir, FFmpeg: ff}, sink: func(MotionEvent) {}}
+	var ready atomic.Bool
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(200 * time.Millisecond):
+				if w.liveReady() {
+					ready.Store(true)
+				}
+			}
+		}
+	}()
+	frames, err := w.runOnce(context.Background(), motionSource{name: "test", input: []string{"-re", "-i", clip}, liveDir: "live-sub/c"},
+		sensitivities["medium"])
+	close(stop)
+	if frames < 40 {
+		t.Fatalf("%d pictures (err %v)", frames, err)
+	}
+	if !ready.Load() {
+		t.Error("live output never offered")
+	}
+	if w.liveReady() {
+		t.Error("live output still offered after the analyzer stopped")
+	}
+	if c := liveCodec(filepath.Join(dir, "live-sub", "c")); c != "h264" {
+		t.Errorf("live codec %q", c)
+	}
+
+	// A live folder that cannot be made (a file is in the way) leaves the
+	// analysis running, without the live output.
+	blocked := t.TempDir()
+	os.WriteFile(filepath.Join(blocked, "live-sub"), nil, 0o644)
+	w2 := &motionWorker{spec: motionSpec{Cam: Camera{ID: "c"}, StorageDir: blocked, FFmpeg: ff}, sink: func(MotionEvent) {}}
+	if frames, err := w2.runOnce(context.Background(), motionSource{name: "test", input: []string{"-i", clip}, liveDir: "live-sub/c"},
+		sensitivities["medium"]); frames != 9*motionFPS || w2.liveReady() {
+		t.Errorf("analysis without a live folder: %d pictures (err %v)", frames, err)
+	}
+
+	// A live output that cannot be written (here its folder is missing)
+	// leaves the analysis running to the end of the input.
+	cmd := exec.Command(ff, append([]string{"-nostdin"}, motionArgs(motionSource{input: []string{"-i", clip}, liveDir: "missing/c"})...)...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if want := motionW * motionH * 9 * motionFPS; err != nil || len(out) != want {
+		t.Errorf("analysis with a failing live output: %d bytes, want %d (err %v)", len(out), want, err)
 	}
 }
 

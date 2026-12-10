@@ -21,10 +21,13 @@ import (
 )
 
 const (
-	recSubdir    = "rec"
-	liveSubdir   = "live"
-	recTimeFmt   = "20060102-150405"
-	stallTimeout = 45 * time.Second
+	recSubdir  = "rec"
+	liveSubdir = "live"
+	// Low-resolution live view, written by the motion analyzer from the
+	// camera's substream (see motionSources).
+	liveSubSubdir = "live-sub"
+	recTimeFmt    = "20060102-150405"
+	stallTimeout  = 45 * time.Second
 	// Recording files are cut at this length. Playback seeks inside a file by
 	// byte range, so the length only trades the number of files against how
 	// much one file holds.

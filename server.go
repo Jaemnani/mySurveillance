@@ -126,6 +126,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/tunnel/qr.png", a.auth(a.handleTunnelQR))
 	mux.HandleFunc("GET /rec/{cam}/{file}", a.auth(a.handleRecFile))
 	mux.HandleFunc("GET /live/{cam}/{file}", a.auth(a.handleLiveFile))
+	mux.HandleFunc("GET /live/{cam}/sub/{file}", a.auth(a.handleLiveSubFile))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -265,7 +266,9 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Error   string     `json:"error,omitempty"`
 		Since   *time.Time `json:"since,omitempty"`
 		LiveURL string     `json:"liveUrl"`
-		Source  string     `json:"source"` // where the video comes from, without credentials
+		// The low-resolution live view, while it works (see MotionManager.LiveSub).
+		LiveSubURL string `json:"liveSubUrl,omitempty"`
+		Source     string `json:"source"` // where the video comes from, without credentials
 	}
 	cams := []camOut{}
 	for _, c := range cfg.Cameras {
@@ -275,6 +278,9 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 			if u, err := url.Parse(c.URL); err == nil {
 				o.Source = u.Host
 			}
+		}
+		if a.motion != nil && a.motion.LiveSub(c.ID) {
+			o.LiveSubURL = "/live/" + c.ID + "/sub/index.m3u8"
 		}
 		if st, ok := states[c.ID]; ok {
 			since := st.Since
@@ -449,6 +455,14 @@ func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleLiveFile(w http.ResponseWriter, r *http.Request) {
+	a.serveLive(w, r, liveSubdir)
+}
+
+func (a *App) handleLiveSubFile(w http.ResponseWriter, r *http.Request) {
+	a.serveLive(w, r, liveSubSubdir)
+}
+
+func (a *App) serveLive(w http.ResponseWriter, r *http.Request, subdir string) {
 	cam, file := r.PathValue("cam"), r.PathValue("file")
 	if !camIDRe.MatchString(cam) || !liveFileRe.MatchString(file) {
 		http.NotFound(w, r)
@@ -458,7 +472,7 @@ func (a *App) handleLiveFile(w http.ResponseWriter, r *http.Request) {
 	if strings.HasSuffix(file, ".m3u8") {
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	}
-	http.ServeFile(w, r, filepath.Join(a.Config().StorageDir, liveSubdir, cam, file))
+	http.ServeFile(w, r, filepath.Join(a.Config().StorageDir, subdir, cam, file))
 }
 
 // minRemotePassword is the shortest password allowed while the viewer is
