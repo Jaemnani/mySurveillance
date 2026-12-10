@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"math/rand"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -234,6 +235,16 @@ func TestMotionLiveSub(t *testing.T) {
 	}
 	if c := liveCodec(filepath.Join(dir, "live-sub", "c")); c != "h264" {
 		t.Errorf("live codec %q", c)
+	}
+
+	// A live folder that cannot be made (a file is in the way) leaves the
+	// analysis running, without the live output.
+	blocked := t.TempDir()
+	os.WriteFile(filepath.Join(blocked, "live-sub"), nil, 0o644)
+	w2 := &motionWorker{spec: motionSpec{Cam: Camera{ID: "c"}, StorageDir: blocked, FFmpeg: ff}, sink: func(MotionEvent) {}}
+	if frames, err := w2.runOnce(context.Background(), motionSource{name: "test", input: []string{"-i", clip}, liveDir: "live-sub/c"},
+		sensitivities["medium"]); frames != 9*motionFPS || w2.liveReady() {
+		t.Errorf("analysis without a live folder: %d pictures (err %v)", frames, err)
 	}
 
 	// A live output that cannot be written (here its folder is missing)

@@ -522,10 +522,11 @@ func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensi
 		liveDir = filepath.Join(s.StorageDir, filepath.FromSlash(src.liveDir))
 		os.RemoveAll(liveDir) // segments of an earlier run would be mistaken for new ones
 		if err := os.MkdirAll(liveDir, 0o755); err != nil {
-			return 0, err
+			src.liveDir, liveDir = "", "" // the live output is extra: analyze without it
+		} else {
+			w.liveCodec.Store("")
+			defer w.liveAt.Store(0)
 		}
-		w.liveCodec.Store("")
-		defer w.liveAt.Store(0)
 	}
 	cmd := exec.Command(s.FFmpeg, motionArgs(src)...)
 	cmd.Dir = s.StorageDir
