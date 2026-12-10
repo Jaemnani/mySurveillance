@@ -158,6 +158,13 @@ dialog::backdrop{background:#000a}
 .badge{font-size:12px;border:1px solid var(--warn);color:var(--warn);border-radius:6px;padding:0 6px;margin-left:6px}
 .found{padding:10px 4px;border-top:1px solid var(--line)}
 @media (max-width:640px){#chipStore .meter{display:none}.brand span{display:none}}
+/* full screen: the live cameras alone. The header waits above the top edge
+   and slides down when the pointer reaches it (or on a tap). */
+#app.full #bar,#app.full #layoutBar,#app.full .cell .tag,#app.full .cell .tools{display:none}
+#app.full #top{position:fixed;left:0;right:0;top:0;z-index:30;transform:translateY(-100%);transition:transform .18s ease;box-shadow:0 4px 18px #000a}
+#app.full.peek #top{transform:none}
+#app.full.idle,#app.full.idle *{cursor:none}
+@media (prefers-reduced-motion:reduce){#app.full #top{transition:none}}
 
 /* phones: nothing may be wider than the screen, and the page itself never
    scrolls (only the settings panel does). Hiding just overflow-x made the
@@ -213,6 +220,7 @@ body{position:fixed;inset:0}
     <span class="sp"></span>
     <button class="ib" id="layoutBtn" title="화면 배치" aria-label="화면 배치"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></button>
     <button class="ib" id="setBtn" title="설정" aria-label="설정"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
+    <button class="ib" id="fullBtn"></button>
   </div>
   <div id="layoutBar" class="hide">
     <span class="num">가로 <button id="colsDn">−</button><b id="colsN"></b><button id="colsUp">+</button></span>
@@ -527,7 +535,7 @@ function buildGrid() {
 function setEditing(on) {
   editing = on; $('layoutBar').classList.toggle('hide', !on); $('layoutBtn').classList.toggle('on', on); buildGrid();
 }
-$('layoutBtn').onclick = () => setEditing(!editing);
+$('layoutBtn').onclick = () => { if (full) setFull(false); setEditing(!editing); };
 $('layoutDone').onclick = () => setEditing(false);
 const resize = (key, d) => () => { normalizeLayout(); layout.auto = false; layout[key] += d; saveLayout(); buildGrid(); };
 $('colsDn').onclick = resize('cols', -1); $('colsUp').onclick = resize('cols', 1);
@@ -1086,10 +1094,56 @@ $('tl').addEventListener('pointermove', e => {
 $('tl').addEventListener('pointerleave', () => $('tlTip').classList.add('hide'));
 addEventListener('keydown', e => {
   if ($('setDlg').open || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) || $('app').classList.contains('hide')) return;
+  if (e.code === 'KeyF' && !e.ctrlKey && !e.metaKey && !e.altKey) { setFull(!full); return; }
+  if (full) { if (e.key === 'Escape') setFull(false); return; } // live only: no seeking
   if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); }
   else if (e.key === 'ArrowLeft') e.shiftKey ? gotoEvent(-1) : seek(T - 10000);
   else if (e.key === 'ArrowRight') e.shiftKey ? gotoEvent(1) : seek(T + 10000);
 });
+
+/* ---------- full screen ---------- */
+// The live cameras fill the screen with nothing else on it, in the browser's
+// full screen where it has one (an iPhone has none: the page alone then).
+// The header comes down while the pointer is at the top edge, or for a few
+// seconds after a tap; the pointer itself hides when it rests.
+const FULL_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></svg>';
+const SHRINK_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4v4a1 1 0 0 1-1 1H4M20 9h-4a1 1 0 0 1-1-1V4M15 20v-4a1 1 0 0 1 1-1h4M4 15h4a1 1 0 0 1 1 1v4"/></svg>';
+let full = false, peekTimer = 0, idleTimer = 0;
+const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement;
+function setFull(on) {
+  full = on;
+  if (on) { if (editing) setEditing(false); goLive(); }
+  $('app').classList.toggle('full', on); peek(false); wake();
+  const b = $('fullBtn'), label = on ? '전체 화면 끝내기 (F)' : '전체 화면 (F)';
+  b.innerHTML = on ? SHRINK_ICON : FULL_ICON; b.title = label; b.setAttribute('aria-label', label);
+  const de = document.documentElement, req = de.requestFullscreen || de.webkitRequestFullscreen, exit = document.exitFullscreen || document.webkitExitFullscreen;
+  try {
+    const r = on && !fsElement() && req ? req.call(de) : !on && fsElement() && exit ? exit.call(document) : null;
+    if (r && r.catch) r.catch(() => {}); // refused: the page alone still fills the window
+  } catch {}
+}
+// Leaving the browser's full screen (Esc, a gesture) leaves the mode too.
+for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener(ev, () => { if (full && !fsElement()) setFull(false); });
+function peek(on) {
+  clearTimeout(peekTimer);
+  $('app').classList.toggle('peek', on && full);
+}
+function wake() {
+  $('app').classList.remove('idle'); clearTimeout(idleTimer);
+  if (full) idleTimer = setTimeout(() => { if (!$('app').classList.contains('peek')) $('app').classList.add('idle'); }, 2500);
+}
+document.addEventListener('pointermove', e => {
+  if (!full || e.pointerType === 'touch') return;
+  wake();
+  if (e.clientY <= 4) peek(true);
+  else if (e.clientY > $('top').offsetHeight + 24) peek(false);
+});
+document.addEventListener('pointerdown', e => {
+  if (!full || e.pointerType !== 'touch') return;
+  peek(true); peekTimer = setTimeout(() => peek(false), 4000);
+});
+$('fullBtn').onclick = () => setFull(!full);
+setFull(false);
 
 /* ---------- settings window ---------- */
 let cams = [], devices = null, limitBy = 'days', usage = null;
