@@ -62,6 +62,8 @@ h3{margin:0 0 8px;font-size:16px}
 .cell.big{grid-column:span 2;grid-row:span 2}
 .cell video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;transform-origin:0 0}
 .cell{touch-action:none} /* pinch zooms the picture, not the page */
+.cell{container-type:inline-size}
+@container (max-width:300px){.cell .tag .addr{display:none}}
 .cell.zoomed{cursor:grab}.cell.zoomed:active{cursor:grabbing}
 #grid.cover .cell video{object-fit:cover}
 #grid.solo .cell{display:none}
@@ -710,7 +712,9 @@ function syncCell(c, now, rate) {
   if (!cam) { if (c.key) unload(c); c.msg.textContent = editing ? '' : '비어 있는 칸'; c.dl.classList.add('hide'); return; }
   if (hiddenCell(c)) { if (c.key) unload(c); c.msg.textContent = ''; return; } // another camera is shown alone: download nothing
   c.tag.className = 'tag ' + cam.state;
-  if (!c.tag.firstChild || c.tag.dataset.n !== cam.name) { c.tag.dataset.n = cam.name; c.tag.replaceChildren(el('span', {className: 'dot'}), cam.name); }
+  if (!c.tag.firstChild || c.tag.dataset.n !== cam.name) { c.tag.dataset.n = cam.name; const m = cam.name.match(/^(.*?\S)(\s*\([^)]*\))$/); // a narrow cell leaves out the address in brackets
+    c.tag.title = cam.name; c.tag.replaceChildren(el('span', {className: 'dot'}), ...(m ? [m[1], el('span', {className: 'addr', textContent: m[2]})] : [cam.name]));
+  }
   if (mode === 'live') {
     c.dl.classList.add('hide'); c.rec = null;
     if (cam.state !== 'recording') {
@@ -775,8 +779,16 @@ const PLAY_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="
 const HOUR = 3600000, MIN_SPAN = 5 * 60000, MAX_SPAN = 7 * DAY;
 let tlSig = '', tlSpan = DAY, tlStart = dayStart(Date.now()), tlFree = false, dragging = false;
 let tlEvents = []; // motion events drawn on the timeline now, with their camera and row
-let tlRows = {cams: [], h: 16}; // the cameras with a row on the timeline, and the row height
+let tlRows = {cams: [], h: 16, gw: 0}; // the cameras with a row on the timeline, the row height and the width of the name column
 const TL_AXIS = 18; // the strip with the time labels, below the rows
+// Where a pointer is along the time axis, as a fraction of the window: the
+// name column on the left is not part of it.
+const tlPlotW = () => Math.max(1, ($('tl').clientWidth || 1) - tlRows.gw);
+function tlFrac(clientX) {
+  const r = $('tl').getBoundingClientRect();
+  return Math.min(1, Math.max(0, (clientX - r.left - tlRows.gw) / tlPlotW()));
+}
+const inGutter = clientX => clientX - $('tl').getBoundingClientRect().left < tlRows.gw;
 // One row per camera on screen; only the one shown alone gets a row then.
 function tlCams() {
   return [...new Set((solo >= 0 ? [cells[solo]] : cells).map(c => c && c.cam).filter(Boolean))];
@@ -806,10 +818,11 @@ function drawClock(now) {
     tlStart = tlSpan === DAY && tlStart === dayStart(tlStart) ? dayStart(T) // an untouched day view turns the page
       : T - tlSpan * (mode === 'live' ? 0.9 : 0.15);
   const ws = tlStart, s = tlSpan, tl = $('tl'), width = tl.clientWidth || 1, cams = tlCams();
-  const sig = [ws, s, cacheVer, cams.join(), Math.floor(now / 10000), width, innerWidth < 560].join('|');
+  const names = status ? status.cameras.map(c => c.name).join('\n') : '';
+  const sig = [ws, s, cacheVer, cams.join(), names, Math.floor(now / 10000), width, innerWidth < 560].join('|');
   if (sig !== tlSig) { tlSig = sig; drawTimeline(cams, ws, s, width, now); }
   const cur = $('tlCur');
-  if (cur) { cur.style.left = 'calc(' + (T - ws) / s * 100 + '% - 1px)'; cur.classList.toggle('hide', T < ws || T > ws + s); }
+  if (cur) { cur.style.left = (tlRows.gw + (T - ws) / s * Math.max(1, width - tlRows.gw) - 1) + 'px'; cur.classList.toggle('hide', T < ws || T > ws + s); }
 }
 // The timeline is one canvas, redrawn only when what it shows changes. Each
 // camera gets a row: recorded time in blue, motion in orange; spans closer
@@ -826,7 +839,29 @@ function drawTimeline(cams, ws, s, width, now) {
   cv.width = Math.round(width * dpr); cv.height = Math.round(h * dpr);
   const g = cv.getContext('2d'), css = getComputedStyle(document.documentElement), col = v => css.getPropertyValue(v).trim();
   g.scale(dpr, dpr);
-  const X = t => (t - ws) / s * width;
+  // The camera names get a column of their own on the left, as wide as the
+  // longest name of any camera, so every row's time axis starts at the same
+  // place whatever is on screen. A narrow timeline leaves out the part in
+  // brackets (the address), then cuts what still does not fit. The column is
+  // measured in the largest name font, so it keeps its width when the rows
+  // grow or shrink; rows too short to read leave it blank.
+  const camName = cam => (camById(cam) || {}).name || cam, nameFont = Math.min(11, rh - 3) + 'px system-ui,sans-serif';
+  const all = [...(status ? status.cameras.map(c => c.name) : []), ...cams.map(camName)];
+  let gw = 0, label = camName;
+  if (all.length) {
+    g.font = '11px system-ui,sans-serif';
+    const short = t => t.replace(/\s*\([^)]*\)\s*$/, '') || t, widest = list => Math.max(...list.map(t => g.measureText(t).width)) + 10;
+    const max = Math.round(width * .2), brief = innerWidth < 560 || widest(all) > max; // a phone shows the names alone
+    gw = Math.ceil(Math.min(max, widest(brief ? all.map(short) : all)));
+    label = cam => {
+      let t = brief ? short(camName(cam)) : camName(cam);
+      if (g.measureText(t).width <= gw - 10) return t;
+      while (t.length > 1 && g.measureText(t + '…').width > gw - 10) t = t.slice(0, -1);
+      return t + '…';
+    };
+  }
+  tlRows.gw = gw;
+  const pw = Math.max(1, width - gw), X = t => gw + (t - ws) / s * pw;
   const bars = (spans, y, color, minW) => {
     g.fillStyle = color;
     let a = null, b = 0;
@@ -865,19 +900,22 @@ function drawTimeline(cams, ws, s, width, now) {
     g.globalAlpha = .55; bars(recs, y + 1, col('--accent'), 1); g.globalAlpha = 1;
     bars(evs, y + 1, col('--ev'), 3);
   });
-  if (now < ws + s) { g.fillStyle = '#ffffff0b'; g.fillRect(Math.max(0, X(now)), 0, width, h); }
-  // camera names, where the rows are tall enough to read them
-  if (rh >= 10 && cams.length > 1) {
-    g.font = Math.min(11, rh - 3) + 'px system-ui,sans-serif'; g.textBaseline = 'middle';
-    cams.forEach((cam, i) => {
-      const name = (camById(cam) || {}).name || cam, w = g.measureText(name).width + 8, y = 2 + i * rh;
-      g.fillStyle = '#0009'; g.fillRect(0, y + 1, w, rh - 2);
-      g.fillStyle = col('--text'); g.fillText(name, 4, y + rh / 2 + .5);
-    });
-  }
+  if (now < ws + s) { g.fillStyle = '#ffffff0b'; g.fillRect(Math.max(gw, X(now)), 0, width, h); }
+  // the name column, where the rows are tall enough to read them; its foot
+  // tells the day the window starts on
   g.font = '11px system-ui,sans-serif'; g.textBaseline = 'alphabetic';
+  if (gw) {
+    g.fillStyle = '#0006'; g.fillRect(0, 0, gw, h);
+    g.fillStyle = col('--line'); g.fillRect(gw - 1, 0, 1, h);
+    const d1 = new Date(ws);
+    g.fillStyle = col('--text'); g.fillText((d1.getMonth() + 1) + '/' + d1.getDate(), 5, h - 5);
+    g.font = nameFont; g.textBaseline = 'middle';
+    if (rh >= 10) cams.forEach((cam, i) => g.fillText(label(cam), 5, 2 + i * rh + rh / 2 + .5));
+    g.font = '11px system-ui,sans-serif'; g.textBaseline = 'alphabetic';
+  }
   for (const t of ticks) {
     const d2 = new Date(t), midnight = d2.getHours() === 0 && d2.getMinutes() === 0;
+    if (gw && t === ws) continue; // the name column's foot already says which day
     g.fillStyle = midnight ? col('--text') : col('--dim');
     g.fillText(midnight ? (d2.getMonth() + 1) + '/' + d2.getDate() : hhmm(d2), Math.round(X(t)) + 4, h - 5);
   }
@@ -894,10 +932,7 @@ function flashCam(cam) {
     c.hlTimer = setTimeout(() => c.box.classList.remove('hl'), 2500);
   }
 }
-function tlSeek(e) {
-  const r = $('tl').getBoundingClientRect();
-  seek(tlStart + Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * tlSpan);
-}
+function tlSeek(e) { seek(tlStart + tlFrac(e.clientX) * tlSpan); }
 // A click jumps to that time; dragging slides the window to earlier or later
 // times, across midnight into other days.
 let grab = null;
@@ -910,24 +945,26 @@ $('tl').onpointermove = e => {
   const dx = e.clientX - grab.x;
   if (!grab.moved && Math.abs(dx) < 5) return;
   grab.moved = true; $('tl').classList.add('grabbing');
-  setWindow(grab.start - dx / ($('tl').clientWidth || 1) * tlSpan, tlSpan);
+  setWindow(grab.start - dx / tlPlotW() * tlSpan, tlSpan);
 };
 // The motion event under the pointer, allowing a few pixels around short
 // ones: in the camera row pointed at, or in any row below them.
 function eventAt(clientX, clientY) {
-  const r = $('tl').getBoundingClientRect(), t = tlStart + (clientX - r.left) / r.width * tlSpan, slack = 6 / r.width * tlSpan, now = Date.now();
+  if (inGutter(clientX)) return null;
+  const pw = tlPlotW(), t = tlStart + tlFrac(clientX) * tlSpan, slack = 6 / pw * tlSpan, now = Date.now();
   const row = tlRowAt(clientY);
   let best = null;
   for (const v of tlEvents)
     if ((row < 0 || v.row === row) && t >= v.start - slack && t <= (v.end || now) + slack && (!best || Math.abs(t - v.start) < Math.abs(t - best.start))) best = v;
-  return best && {ev: best, intoStart: (t - best.start) / tlSpan * r.width}; // intoStart: pixels past the start
+  return best && {ev: best, intoStart: (t - best.start) / tlSpan * pw}; // intoStart: pixels past the start
 }
 // A click on an event plays it from 3 s before it starts; further inside a
 // long event it goes to the moment clicked, like anywhere else.
 $('tl').onpointerup = e => {
   if (grab && !grab.moved) {
-    const hit = eventAt(e.clientX, e.clientY);
-    if (hit && hit.intoStart <= 12) { seek(hit.ev.start - 3000); flashCam(hit.ev.cam); } else tlSeek(e);
+    const hit = eventAt(e.clientX, e.clientY), row = tlRowAt(e.clientY);
+    if (inGutter(e.clientX)) { if (row >= 0) flashCam(tlRows.cams[row]); } // a name shows where that camera is
+    else if (hit && hit.intoStart <= 12) { seek(hit.ev.start - 3000); flashCam(hit.ev.cam); } else tlSeek(e);
   }
   endGrab();
 };
@@ -935,9 +972,8 @@ $('tl').onpointercancel = () => endGrab();
 function endGrab() { grab = null; dragging = false; $('tl').classList.remove('grabbing'); }
 $('tl').addEventListener('wheel', e => {
   e.preventDefault();
-  const r = $('tl').getBoundingClientRect();
-  if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) setWindow(tlStart + (e.deltaX || e.deltaY) / r.width * tlSpan, tlSpan); // sideways: move
-  else zoomTimeline(Math.exp(e.deltaY * 0.0015), (e.clientX - r.left) / r.width);
+  if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) setWindow(tlStart + (e.deltaX || e.deltaY) / tlPlotW() * tlSpan, tlSpan); // sideways: move
+  else zoomTimeline(Math.exp(e.deltaY * 0.0015), tlFrac(e.clientX));
 }, {passive: false});
 const zoomAtClock = f => () => { const inView = T >= tlStart && T <= tlStart + tlSpan; zoomTimeline(f, inView ? (T - tlStart) / tlSpan : 0.5); };
 $('zIn').onclick = zoomAtClock(0.5); $('zOut').onclick = zoomAtClock(2);
@@ -1025,14 +1061,27 @@ addEventListener('keydown', e => { if (e.key === 'Escape' && calOpen()) closeCal
 const pinTop = () => { if (scrollX || scrollY) scrollTo(0, 0); };
 for (const ev of ['resize', 'orientationchange', 'focusout']) addEventListener(ev, () => { pinTop(); setTimeout(pinTop, 300); });
 if (window.visualViewport) visualViewport.addEventListener('resize', pinTop);
+// The tooltip is centred over x, but kept whole inside the timeline.
+function placeTip(x) {
+  const tip = $('tlTip'), w = $('tl').clientWidth;
+  tip.classList.remove('hide');
+  const half = tip.offsetWidth / 2;
+  tip.style.left = Math.max(half, Math.min(w - half, x)) + 'px';
+}
 $('tl').addEventListener('pointermove', e => {
-  const r = $('tl').getBoundingClientRect(), f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), d = new Date(tlStart + f * tlSpan), tip = $('tlTip');
+  const r = $('tl').getBoundingClientRect(), f = tlFrac(e.clientX), d = new Date(tlStart + f * tlSpan), tip = $('tlTip');
   const hit = eventAt(e.clientX, e.clientY), dur = hit && Math.max(1, Math.round(((hit.ev.end || Date.now()) - hit.ev.start) / 1000));
   const row = tlRowAt(e.clientY), cam = hit ? hit.ev.cam : row >= 0 && tlRows.cams.length > 1 ? tlRows.cams[row] : '';
+  const name = c => (camById(c) || {}).name || c;
+  if (inGutter(e.clientX)) { // the whole name, which the column may have shortened
+    if (row < 0) { tip.classList.add('hide'); return; }
+    tip.textContent = name(tlRows.cams[row]); placeTip(e.clientX - r.left);
+    return;
+  }
   tip.textContent = (tlSpan > DAY ? (d.getMonth() + 1) + '/' + d.getDate() + ' ' : '') + hhmm(d) + ':' + pad(d.getSeconds())
-    + (cam ? ' · ' + ((camById(cam) || {}).name || cam) : '')
+    + (cam ? ' · ' + name(cam) : '')
     + (hit ? ' · 움직임 ' + (dur < 60 ? dur + '초' : Math.round(dur / 60) + '분') + (hit.ev.end ? '' : ' (진행 중)') : '');
-  tip.style.left = Math.min(r.width - 40, Math.max(40, f * r.width)) + 'px'; tip.classList.remove('hide');
+  placeTip(tlRows.gw + f * tlPlotW());
 });
 $('tl').addEventListener('pointerleave', () => $('tlTip').classList.add('hide'));
 addEventListener('keydown', e => {
