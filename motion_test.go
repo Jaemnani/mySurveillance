@@ -235,6 +235,15 @@ func TestMotionLiveSub(t *testing.T) {
 	if c := liveCodec(filepath.Join(dir, "live-sub", "c")); c != "h264" {
 		t.Errorf("live codec %q", c)
 	}
+
+	// A live output that cannot be written (here its folder is missing)
+	// leaves the analysis running to the end of the input.
+	cmd := exec.Command(ff, append([]string{"-nostdin"}, motionArgs(motionSource{input: []string{"-i", clip}, liveDir: "missing/c"})...)...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if want := motionW * motionH * 9 * motionFPS; err != nil || len(out) != want {
+		t.Errorf("analysis with a failing live output: %d bytes, want %d (err %v)", len(out), want, err)
+	}
 }
 
 // The camera's clock overlay changes every second in the same spot, and its

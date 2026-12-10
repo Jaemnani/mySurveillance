@@ -367,12 +367,15 @@ func motionArgs(src motionSource) []string {
 	// fill a frame rate
 	a = append(a, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1")
 	if src.liveDir != "" {
-		// Copied, not re-encoded, so it costs next to nothing. Through tee
-		// with onfail=ignore, a failing live output (disk trouble) never stops
-		// the analysis; liveReady then simply stops offering it.
+		// Copied, not re-encoded, so it costs next to nothing. A failing live
+		// output (disk trouble) must not stop the analysis: tee drops a slave
+		// with onfail=ignore but quits once all of them failed, so a null
+		// slave that cannot fail keeps it going. liveReady then simply stops
+		// offering the live output.
 		a = append(a, "-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "copy", "-f", "tee",
 			fmt.Sprintf("[f=hls:onfail=ignore:hls_time=1:hls_list_size=6:hls_flags=delete_segments+omit_endlist:"+
-				"hls_segment_type=fmp4:hls_fmp4_init_filename=init.mp4:hls_segment_filename=%s/seg%%05d.m4s]%s/index.m3u8",
+				"hls_segment_type=fmp4:hls_fmp4_init_filename=init.mp4:hls_segment_filename=%s/seg%%05d.m4s]%s/index.m3u8"+
+				"|[f=null:onfail=ignore]-",
 				src.liveDir, src.liveDir))
 	}
 	return a
