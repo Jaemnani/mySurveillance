@@ -9,7 +9,9 @@ import (
 	"log"
 	"math"
 	"math/bits"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -329,6 +331,11 @@ type motionSource struct {
 	name      string
 	input     []string // ffmpeg input options, ending with -i
 	keyframes bool     // only keyframes are decoded: a picture every few seconds
+	// liveDir, when set, is where the stream is also written as-is as a live
+	// HLS playlist (relative to the storage folder): the low-resolution live
+	// view comes from the analyzer's own connection, since cameras often
+	// refuse a third one.
+	liveDir string
 }
 
 // motionSources lists where pictures of an IP camera can come from, best
@@ -343,7 +350,8 @@ func motionSources(cam Camera) []motionSource {
 	rtsp := []string{"-rtsp_transport", "tcp", "-timeout", "15000000"}
 	var out []motionSource
 	if sub := substreamURL(cam.URL); sub != "" {
-		out = append(out, motionSource{name: "보조 스트림", input: append(rtsp[:4:4], "-i", sub)})
+		out = append(out, motionSource{name: "보조 스트림", input: append(rtsp[:4:4], "-i", sub),
+			liveDir: liveSubSubdir + "/" + cam.ID})
 	}
 	return append(out, motionSource{name: "주 스트림 키프레임", keyframes: true,
 		input: append(rtsp[:4:4], "-skip_frame", "nokey", "-i", cam.URL)})
@@ -357,7 +365,17 @@ func motionArgs(src motionSource) []string {
 	a := append([]string{"-hide_banner", "-loglevel", "error", "-nostats"}, src.input...)
 	// passthrough: one picture out per picture decoded, never repeated to
 	// fill a frame rate
-	return append(a, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1")
+	a = append(a, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1")
+	if src.liveDir != "" {
+		// Copied, not re-encoded, so it costs next to nothing. Through tee
+		// with onfail=ignore, a failing live output (disk trouble) never stops
+		// the analysis; liveReady then simply stops offering it.
+		a = append(a, "-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "copy", "-f", "tee",
+			fmt.Sprintf("[f=hls:onfail=ignore:hls_time=1:hls_list_size=6:hls_flags=delete_segments+omit_endlist:"+
+				"hls_segment_type=fmp4:hls_fmp4_init_filename=init.mp4:hls_segment_filename=%s/seg%%05d.m4s]%s/index.m3u8",
+				src.liveDir, src.liveDir))
+	}
+	return a
 }
 
 type motionSpec struct {
@@ -372,6 +390,26 @@ type motionWorker struct {
 	sink   func(MotionEvent)
 	cancel context.CancelFunc
 	done   chan struct{}
+	// The low-resolution live output: when it last got a new segment (unix
+	// ns, 0 while not written) and its codec once known.
+	liveAt    atomic.Int64
+	liveCodec atomic.Value // string
+}
+
+// liveFresh is how long the low-resolution live output may go without a new
+// segment before it is no longer offered (segments are a keyframe interval
+// long, often 2-4 s).
+const liveFresh = 25 * time.Second
+
+// liveCheck is how often the low-resolution live output is looked at.
+const liveCheck = 2 * time.Second
+
+// liveReady reports whether the low-resolution live output works and plays
+// everywhere: only H.264 is offered, as some browsers cannot play H.265.
+func (w *motionWorker) liveReady() bool {
+	at := w.liveAt.Load()
+	c, _ := w.liveCodec.Load().(string)
+	return at != 0 && time.Since(time.Unix(0, at)) < liveFresh && c == "h264"
 }
 
 // MotionManager runs a motion analyzer for each enabled camera.
@@ -416,6 +454,15 @@ func (m *MotionManager) Apply(cfg Config, ffmpeg string) {
 			go w.run(ctx)
 		}
 	}
+}
+
+// LiveSub reports whether the camera's low-resolution live view can be
+// played now (see motionSource.liveDir).
+func (m *MotionManager) LiveSub(id string) bool {
+	m.mu.Lock()
+	w := m.workers[id]
+	m.mu.Unlock()
+	return w != nil && w.liveReady()
 }
 
 func (m *MotionManager) StopAll() {
@@ -467,6 +514,16 @@ func (w *motionWorker) run(ctx context.Context) {
 
 func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensitivity) (frames int, err error) {
 	s := w.spec
+	var liveDir string
+	if src.liveDir != "" {
+		liveDir = filepath.Join(s.StorageDir, filepath.FromSlash(src.liveDir))
+		os.RemoveAll(liveDir) // segments of an earlier run would be mistaken for new ones
+		if err := os.MkdirAll(liveDir, 0o755); err != nil {
+			return 0, err
+		}
+		w.liveCodec.Store("")
+		defer w.liveAt.Store(0)
+	}
 	cmd := exec.Command(s.FFmpeg, motionArgs(src)...)
 	cmd.Dir = s.StorageDir
 	setProcAttrs(cmd)
@@ -502,10 +559,12 @@ func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensi
 	var lastPic atomic.Int64
 	lastPic.Store(time.Now().UnixNano())
 	var stalled atomic.Bool
-	readDone := make(chan struct{})
+	readDone, watchDone := make(chan struct{}), make(chan struct{})
 	go func() {
-		t := time.NewTicker(5 * time.Second)
+		defer close(watchDone)
+		t := time.NewTicker(liveCheck)
 		defer t.Stop()
+		liveSig := ""
 		for {
 			select {
 			case <-readDone:
@@ -514,6 +573,15 @@ func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensi
 				cmd.Process.Kill()
 				return
 			case <-t.C:
+				if liveDir != "" {
+					if sig := liveDirSig(liveDir); sig != "" && sig != liveSig {
+						liveSig = sig
+						if c, _ := w.liveCodec.Load().(string); c == "" {
+							w.liveCodec.Store(liveCodec(liveDir))
+						}
+						w.liveAt.Store(time.Now().UnixNano())
+					}
+				}
 				if time.Since(time.Unix(0, lastPic.Load())) > motionStall {
 					stalled.Store(true)
 					cmd.Process.Kill()
@@ -545,6 +613,7 @@ func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensi
 		emit(d.feed(pic, now))
 	}
 	close(readDone)
+	<-watchDone // it may mark the live output; that must come before the reset on return
 	emit(d.flush())
 	cmd.Process.Kill()
 	<-stderrDone

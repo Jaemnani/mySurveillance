@@ -68,6 +68,7 @@ RTSP 카메라는 원본 그대로 저장합니다(CPU 사용 거의 없음). �
 ```
 <저장 폴더>/rec/<카메라ID>/20261114-013811.mp4   녹화 (시작 시각이 파일 이름)
 <저장 폴더>/live/<카메라ID>/index.m3u8           실시간 보기용 임시 파일
+<저장 폴더>/live-sub/<카메라ID>/index.m3u8       여러 칸 보기용 저화질 실시간 파일 (보조 스트림)
 C:\ProgramData\mySurveillance\config.json         설정
 C:\ProgramData\mySurveillance\logs\               로그
 ```
@@ -91,6 +92,7 @@ C:\ProgramData\mySurveillance\logs\               로그
 | GET | `/api/v1/recordings?camera=ID&from=RFC3339&to=RFC3339` | 녹화 구간 목록 |
 | GET | `/rec/<카메라ID>/<파일>` | 녹화 재생 (Range 지원). `?download=1` 이면 다운로드 |
 | GET | `/live/<카메라ID>/index.m3u8` | 실시간 HLS 스트림 |
+| GET | `/live/<카메라ID>/sub/index.m3u8` | 저화질 실시간 HLS 스트림. 쓸 수 있을 때만 status의 `liveSubUrl`에 나옴 |
 
 ## 빌드
 

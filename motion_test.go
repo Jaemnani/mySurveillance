@@ -3,7 +3,11 @@ package main
 import (
 	"context"
 	"math/rand"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -180,6 +184,56 @@ func TestMotionPipeline(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The substream is also copied out as a low-resolution live playlist, offered
+// only while it gets new segments; the keyframe fallback writes none.
+func TestMotionLiveSub(t *testing.T) {
+	srcs := motionSources(Camera{ID: "c", Type: "rtsp", URL: "rtsp://cam/x?channel=1&subtype=0"})
+	if len(srcs) != 2 || srcs[0].liveDir != "live-sub/c" || srcs[1].liveDir != "" {
+		t.Fatalf("sources %+v", srcs)
+	}
+	if strings.Contains(strings.Join(motionArgs(srcs[1]), " "), "hls") {
+		t.Fatal("keyframe source writes a live playlist")
+	}
+
+	ff := testFFmpeg(t)
+	dir := t.TempDir()
+	clip := filepath.Join(dir, "clip.mp4")
+	if out, err := exec.Command(ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=10:d=9",
+		"-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p", clip).CombinedOutput(); err != nil {
+		t.Skipf("no H.264 encoder: %v %s", err, out)
+	}
+	w := &motionWorker{spec: motionSpec{Cam: Camera{ID: "c"}, StorageDir: dir, FFmpeg: ff}, sink: func(MotionEvent) {}}
+	var ready atomic.Bool
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(200 * time.Millisecond):
+				if w.liveReady() {
+					ready.Store(true)
+				}
+			}
+		}
+	}()
+	frames, err := w.runOnce(context.Background(), motionSource{name: "test", input: []string{"-re", "-i", clip}, liveDir: "live-sub/c"},
+		sensitivities["medium"])
+	close(stop)
+	if frames < 40 {
+		t.Fatalf("%d pictures (err %v)", frames, err)
+	}
+	if !ready.Load() {
+		t.Error("live output never offered")
+	}
+	if w.liveReady() {
+		t.Error("live output still offered after the analyzer stopped")
+	}
+	if c := liveCodec(filepath.Join(dir, "live-sub", "c")); c != "h264" {
+		t.Errorf("live codec %q", c)
 	}
 }
 

@@ -215,6 +215,7 @@ body{position:fixed;inset:0}
     <span class="num">가로 <button id="colsDn">−</button><b id="colsN"></b><button id="colsUp">+</button></span>
     <span class="num">세로 <button id="rowsDn">−</button><b id="rowsN"></b><button id="rowsUp">+</button></span>
     <button id="fitBtn"></button>
+    <button id="hqBtn" title="자동: 여러 칸을 볼 때는 가벼운 저화질, 한 칸만 크게 볼 때는 고화질"></button>
     <button id="autoBtn">자동 배치</button>
     <span class="dim" style="flex:1">칸마다 보여줄 카메라를 고르세요. "크게"는 그 칸을 2×2로 키웁니다.</span>
     <button class="primary" id="layoutDone">완료</button>
@@ -384,7 +385,7 @@ setInterval(() => { if (!$('app').classList.contains('hide')) refreshStatus(); }
 /* ---------- layout ---------- */
 // A layout is a grid of cols x rows cells; a "big" cell covers 2x2. It is a
 // per-device preference, so it lives in this browser.
-let layout = {auto: true, cols: 1, rows: 1, fit: 'contain', cells: []};
+let layout = {auto: true, cols: 1, rows: 1, fit: 'contain', hq: false, cells: []};
 try { layout = Object.assign(layout, JSON.parse(localStorage.getItem('ms_layout') || '{}')); } catch {}
 function saveLayout() { try { localStorage.setItem('ms_layout', JSON.stringify(layout)); } catch {} }
 function normalizeLayout() {
@@ -456,13 +457,14 @@ function buildGrid() {
       else lastTap = {x: t.x, y: t.y, t: now};
     });
     box.ondblclick = e => { if (editing || e.target.closest('.tools') || Date.now() - touchAt < 800) return; toggleSolo(); };
-    const cell = {cam: lc.cam, box, video, tag, msg, dl, hls: null, key: '', rec: null, loadedEnd: 0, retryAt: 0};
+    const cell = {idx: i, cam: lc.cam, box, video, tag, msg, dl, hls: null, key: '', rec: null, loadedEnd: 0, retryAt: 0, z: 1, fails: [], subBadUntil: 0};
     // Wheel zooms the picture around the pointer; dragging moves it while zoomed.
     let z = 1, px = 0, py = 0, drag = null;
     const place = () => {
       const w = box.clientWidth, h = box.clientHeight;
       px = Math.min(0, Math.max(w - w * z, px)); py = Math.min(0, Math.max(h - h * z, py));
       video.style.transform = z > 1 ? 'translate(' + px + 'px,' + py + 'px) scale(' + z + ')' : '';
+      cell.z = z;
       box.classList.toggle('zoomed', z > 1); unzoom.classList.toggle('hide', z <= 1);
     };
     box.addEventListener('wheel', e => {
@@ -511,6 +513,7 @@ function buildGrid() {
   }));
   $('colsN').textContent = layout.cols; $('rowsN').textContent = layout.rows;
   $('fitBtn').textContent = layout.fit === 'cover' ? '영상: 칸에 꽉 채움' : '영상: 전체가 보이게';
+  $('hqBtn').textContent = layout.hq ? '실시간 화질: 항상 고화질' : '실시간 화질: 자동';
   tlSig = '';
 }
 function setEditing(on) {
@@ -522,6 +525,7 @@ const resize = (key, d) => () => { normalizeLayout(); layout.auto = false; layou
 $('colsDn').onclick = resize('cols', -1); $('colsUp').onclick = resize('cols', 1);
 $('rowsDn').onclick = resize('rows', -1); $('rowsUp').onclick = resize('rows', 1);
 $('fitBtn').onclick = () => { layout.fit = layout.fit === 'cover' ? 'contain' : 'cover'; saveLayout(); buildGrid(); };
+$('hqBtn').onclick = () => { layout.hq = !layout.hq; saveLayout(); buildGrid(); };
 $('autoBtn').onclick = () => { layout.auto = true; saveLayout(); buildGrid(); };
 
 /* ---------- players ---------- */
@@ -533,12 +537,33 @@ function unload(c) {
 // start == null plays a live stream, otherwise a recording from that second.
 function load(c, url, start) {
   unload(c);
+  c.loadAt = c.moveAt = Date.now(); c.lastT = -1;
   if (window.Hls && Hls.isSupported()) {
-    c.hls = new Hls(start == null
-      ? {liveSyncDurationCount: 2, manifestLoadingMaxRetry: 20, manifestLoadingRetryDelay: 1500}
-      : {startPosition: Math.max(0, start), maxBufferLength: 20, maxMaxBufferLength: 40});
-    c.hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) { unload(c); c.retryAt = Date.now() + 3000; } });
-    c.hls.loadSource(url); c.hls.attachMedia(c.video);
+    const h = c.hls = new Hls(start == null
+      // Live: two segments behind the newest; when it falls further behind
+      // (a slow moment, a stall) it plays a little faster to catch up, and
+      // past five it jumps. Little is kept behind the playhead, so a view
+      // left open for days does not fill memory.
+      ? {liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 5, maxLiveSyncPlaybackRate: 1.15, backBufferLength: 8,
+         manifestLoadingMaxRetry: 20, manifestLoadingRetryDelay: 1500}
+      : {startPosition: Math.max(0, start), maxBufferLength: 20, maxMaxBufferLength: 40, backBufferLength: 30});
+    // A fatal error in a playing stream is first repaired in place, which
+    // keeps the picture on screen; when that keeps failing, or nothing
+    // played yet (no playlist: the camera's output just restarted), the
+    // player is opened anew a moment later.
+    h.on(Hls.Events.ERROR, (_, d) => {
+      if (!d.fatal || c.hls !== h) return;
+      const now = Date.now();
+      c.fails = c.fails.filter(t => now - t < 30000).concat(now);
+      const again = c.fails.length <= 2;
+      if (again && d.type === Hls.ErrorTypes.MEDIA_ERROR) h.recoverMediaError();
+      else if (again && d.type === Hls.ErrorTypes.NETWORK_ERROR && h.levels && h.levels.length) h.startLoad();
+      else {
+        if (c.isSub && !again) c.subBadUntil = now + 60000; // the low-resolution stream keeps failing: use the full one for a while
+        unload(c); c.retryAt = now + 3000;
+      }
+    });
+    h.loadSource(url); h.attachMedia(c.video);
   } else {
     c.video.src = url;
     if (start != null) c.video.addEventListener('loadedmetadata', () => { c.video.currentTime = Math.max(0, start); }, {once: true});
@@ -584,7 +609,7 @@ function seek(t) {
 }
 function tick() {
   const now = Date.now(), dt = now - lastTick; lastTick = now;
-  if ($('app').classList.contains('hide')) return;
+  if ($('app').classList.contains('hide') || document.hidden) return;
   const rate = mode === 'live' ? 1 : parseFloat($('rate').value) || 1;
   if (mode === 'live') T = now;
   else {
@@ -592,7 +617,7 @@ function tick() {
     // network pauses time instead of making the picture jump.
     let ref = null, loading = false, any = false, loaded = true, next = Infinity;
     for (const c of cells) {
-      if (!c.cam) continue;
+      if (!c.cam || hiddenCell(c)) continue;
       const e = recEntry(c.cam, T), r = findRec(e.list, T);
       if (!e.at) loaded = false;
       if (!r) { const n = e.list.find(x => x.start > T); if (n) next = Math.min(next, n.start); continue; }
@@ -617,10 +642,20 @@ function tick() {
   for (const c of cells) syncCell(c, now, rate);
   drawClock(now);
 }
+const hiddenCell = c => solo >= 0 && c.idx !== solo;
+// Several pictures at once play each camera's low-resolution stream when it
+// has one; a single big picture (the only camera, shown alone, or zoomed
+// in) plays the full one.
+function liveUrl(c, cam, now) {
+  const many = solo < 0 && cells.filter(x => x.cam).length > 1;
+  const low = !layout.hq && many && c.z <= 1 && cam.liveSubUrl && now > c.subBadUntil;
+  return low ? cam.liveSubUrl : cam.liveUrl;
+}
 function syncCell(c, now, rate) {
   const cam = camById(c.cam), v = c.video;
   c.tag.classList.toggle('hide', !cam);
   if (!cam) { if (c.key) unload(c); c.msg.textContent = editing ? '' : '비어 있는 칸'; c.dl.classList.add('hide'); return; }
+  if (hiddenCell(c)) { if (c.key) unload(c); c.msg.textContent = ''; return; } // another camera is shown alone: download nothing
   c.tag.className = 'tag ' + cam.state;
   if (!c.tag.firstChild || c.tag.dataset.n !== cam.name) { c.tag.dataset.n = cam.name; c.tag.replaceChildren(el('span', {className: 'dot'}), cam.name); }
   if (mode === 'live') {
@@ -630,8 +665,14 @@ function syncCell(c, now, rate) {
       c.msg.textContent = cam.state === 'retrying' ? '재연결 중 — ' + (cam.error || '') : cam.state === 'starting' ? '카메라에 연결 중…' : '녹화가 꺼져 있습니다';
       return;
     }
-    if (c.key !== 'live' && now > c.retryAt) { load(c, cam.liveUrl); c.key = 'live'; }
-    c.msg.textContent = v.readyState >= 2 ? '' : '실시간 영상 불러오는 중…';
+    const url = liveUrl(c, cam, now);
+    if (c.key !== 'live:' + url && now > c.retryAt) { load(c, url); c.key = 'live:' + url; c.isSub = url === cam.liveSubUrl; }
+    // Short waits keep the last picture without a message; a picture that
+    // stays frozen is opened anew at the newest moment.
+    if (v.currentTime !== c.lastT) { c.lastT = v.currentTime; c.moveAt = now; }
+    const frozen = c.key && !(v.paused && v.readyState >= 2) ? now - c.moveAt : 0;
+    c.msg.textContent = frozen > 1500 ? '실시간 영상 불러오는 중…' : '';
+    if (frozen > 15000) { unload(c); c.retryAt = now; }
     if (v.paused && v.readyState >= 2) v.play().catch(() => {});
     v.playbackRate = 1;
     return;
@@ -658,6 +699,9 @@ function syncCell(c, now, rate) {
   if (!playing && !v.paused) v.pause();
 }
 setInterval(tick, 250);
+// A hidden page downloads no video; on return the players open anew, live
+// ones at the newest moment instead of catching up on what was missed.
+document.addEventListener('visibilitychange', () => { if (document.hidden) cells.forEach(unload); });
 
 /* ---------- timeline ---------- */
 // The timeline shows tlSpan milliseconds starting at tlStart. The wheel zooms
