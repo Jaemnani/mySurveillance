@@ -645,10 +645,11 @@ function tick() {
 const hiddenCell = c => solo >= 0 && c.idx !== solo;
 // Several pictures at once play each camera's low-resolution stream when it
 // has one; a single big picture (the only camera, shown alone, or zoomed
-// in) plays the full one.
+// in) plays the full one, and so does a cell with its sound on: the
+// low-resolution stream carries no audio.
 function liveUrl(c, cam, now) {
   const many = solo < 0 && cells.filter(x => x.cam).length > 1;
-  const low = !layout.hq && many && c.z <= 1 && cam.liveSubUrl && now > c.subBadUntil;
+  const low = !layout.hq && many && c.z <= 1 && c.video.muted && cam.liveSubUrl && now > c.subBadUntil;
   return low ? cam.liveSubUrl : cam.liveUrl;
 }
 function syncCell(c, now, rate) {
@@ -666,7 +667,10 @@ function syncCell(c, now, rate) {
       return;
     }
     const url = liveUrl(c, cam, now);
-    if (c.key !== 'live:' + url && now > c.retryAt) { load(c, url); c.key = 'live:' + url; c.isSub = url === cam.liveSubUrl; }
+    if (c.key !== 'live:' + url && now > c.retryAt) {
+      load(c, url); c.key = 'live:' + url; c.isSub = url === cam.liveSubUrl;
+      v.playbackRate = 1; // from here on hls.js sets it, to catch up when behind
+    }
     // Short waits keep the last picture without a message; a picture that
     // stays frozen is opened anew at the newest moment.
     if (v.currentTime !== c.lastT) { c.lastT = v.currentTime; c.moveAt = now; }
@@ -674,7 +678,7 @@ function syncCell(c, now, rate) {
     c.msg.textContent = frozen > 1500 ? '실시간 영상 불러오는 중…' : '';
     if (frozen > 15000) { unload(c); c.retryAt = now; }
     if (v.paused && v.readyState >= 2) v.play().catch(() => {});
-    v.playbackRate = 1;
+    if (!c.hls) v.playbackRate = 1;
     return;
   }
   const e = recEntry(c.cam, T), r = findRec(e.list, T);
