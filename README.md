@@ -84,12 +84,14 @@ C:\ProgramData\mySurveillance\logs\               로그
 | POST | `/api/v1/login` | `{"password": "..."}` → `{"token": "..."}` |
 | POST | `/api/v1/logout` | 현재 토큰 폐기 |
 | POST | `/api/v1/password` | `{"current": "...", "new": "..."}` 다른 기기는 모두 로그아웃 |
-| GET | `/api/v1/status` | 카메라별 상태, 저장 공간 |
+| GET | `/api/v1/status` | 카메라별 상태, 저장 공간. `?motion=<cursor>`를 붙이면 지난 요청 뒤 시작·끝난 움직임과 다음 cursor도 줌(처음엔 빈 값, `reset`이면 목록을 다시 읽기) |
 | GET / PUT | `/api/v1/config` | 저장 설정과 카메라 목록 조회 / 변경 |
 | GET | `/api/v1/devices` | 이 컴퓨터의 USB 카메라·마이크 목록 |
 | GET | `/api/v1/discover` | 카메라 자동 검색 (서버 대역, 장치 목록, 연결 가능 여부, 등록용 초안) |
 | POST | `/api/v1/discover/onvif` | `{"xaddr","username","password"}` → ONVIF 카메라의 RTSP 주소 |
 | GET | `/api/v1/recordings?camera=ID&from=RFC3339&to=RFC3339` | 녹화 구간 목록 |
+| GET | `/api/v1/timeline?camera=A&camera=B&from=RFC3339&to=RFC3339` | 여러 카메라의 녹화 구간과 움직임을 한 번에 (최대 31일) |
+| GET | `/api/v1/events?camera=ID&from=RFC3339&to=RFC3339` | 움직임 이벤트 목록 (최대 31일, 진행 중이면 `end` 없음) |
 | GET | `/rec/<카메라ID>/<파일>` | 녹화 재생 (Range 지원). `?download=1` 이면 다운로드 |
 | GET | `/live/<카메라ID>/index.m3u8` | 실시간 HLS 스트림 |
 | GET | `/live/<카메라ID>/sub/index.m3u8` | 저화질 실시간 HLS 스트림. 쓸 수 있을 때만 status의 `liveSubUrl`에 나옴 |

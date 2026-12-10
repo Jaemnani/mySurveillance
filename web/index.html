@@ -363,9 +363,14 @@ $('logoutBtn').onclick = async () => { await api('logout', 'POST', {}).catch(() 
 /* ---------- status ---------- */
 let status = null;
 const camById = id => status && status.cameras.find(c => c.id === id);
+// The status poll also brings the motion events that started or ended since
+// the previous one, so the timeline shows them within seconds without
+// asking for each camera's list again.
+let motionCursor = '';
 async function refreshStatus() {
   let st;
-  try { st = await api('status'); } catch { return; }
+  try { st = await api('status?motion=' + encodeURIComponent(motionCursor)); } catch { return; }
+  if (st.motion) applyMotion(st.motion);
   const before = status ? status.cameras.map(c => c.id).join() : null;
   status = st;
   const s = st.storage, n = st.cameras.length, rec = st.cameras.filter(c => c.state === 'recording').length;
@@ -381,7 +386,7 @@ async function refreshStatus() {
   if (before !== st.cameras.map(c => c.id).join()) buildGrid();
   updateCamStatus();
 }
-setInterval(() => { if (!$('app').classList.contains('hide')) refreshStatus(); }, 5000);
+setInterval(() => { if (!$('app').classList.contains('hide') && !document.hidden) refreshStatus(); }, 5000);
 
 /* ---------- layout ---------- */
 // A layout is a grid of cols x rows cells; a "big" cell covers 2x2. It is a
@@ -575,29 +580,69 @@ function load(c, url, start) {
 /* ---------- recordings ---------- */
 const dayStart = t => { const d = new Date(t); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
 const DAY = 86400000;
-const recCache = {}; let cacheVer = 0;
 const rangeQuery = (cam, from, to) => '?camera=' + encodeURIComponent(cam) + '&from=' + encodeURIComponent(new Date(from).toISOString()) + '&to=' + encodeURIComponent(new Date(to).toISOString());
-// A camera's list for one day from the server (recordings or motion events),
-// fetched in the background and refreshed more often for today.
-function dayEntry(cache, what, cam, t, map) {
+// A camera's recordings and motion events for one day, fetched in the
+// background and refreshed more often for today. Every camera due for the
+// same day goes into one request.
+const dayCache = {}, dayDue = new Map();
+let cacheVer = 0, dayTimer = 0;
+const dayTTL = ds => ds === dayStart(Date.now()) ? 15000 : 300000;
+function dayData(cam, t) {
   const ds = dayStart(t), k = cam + '|' + ds;
-  const e = cache[k] || (cache[k] = {at: 0, list: [], busy: false});
-  const ttl = ds === dayStart(Date.now()) ? 15000 : 300000;
-  if (!e.busy && Date.now() - e.at > ttl) {
+  const e = dayCache[k] || (dayCache[k] = {cam, day: ds, at: 0, rec: [], ev: [], busy: false});
+  if (!e.busy && Date.now() - e.at > dayTTL(ds)) {
     e.busy = true;
-    api(what + rangeQuery(cam, ds, ds + DAY))
-      .then(r => { e.list = map(r); e.at = Date.now(); cacheVer++; })
-      .catch(() => { e.at = Date.now() - ttl + 5000; })
-      .finally(() => { e.busy = false; });
+    dayDue.set(ds, (dayDue.get(ds) || []).concat(e));
+    if (!dayTimer) dayTimer = setTimeout(fetchDays, 0);
   }
   return e;
 }
-const recEntry = (cam, t) => dayEntry(recCache, 'recordings', cam, t,
-  r => r.recordings.map(x => ({start: Date.parse(x.start), end: Date.parse(x.end), file: x.file, url: x.url})));
+function fetchDays() {
+  dayTimer = 0;
+  for (const [ds, list] of dayDue) {
+    const q = list.map(e => 'camera=' + encodeURIComponent(e.cam)).join('&')
+      + '&from=' + encodeURIComponent(new Date(ds).toISOString()) + '&to=' + encodeURIComponent(new Date(ds + DAY).toISOString());
+    api('timeline?' + q)
+      .then(r => {
+        for (const e of list) {
+          const d = r.cameras[e.cam] || {recordings: [], events: []};
+          e.rec = d.recordings.map(x => ({start: Date.parse(x.start), end: Date.parse(x.end), file: x.file, url: x.url}));
+          e.ev = d.events.map(parseEv); e.at = Date.now();
+          for (const p of pushed) if (p.cam === e.cam && dayStart(p.ev.start) === ds) mergeEv(e, p.ev);
+        }
+        cacheVer++;
+      })
+      .catch(() => { for (const e of list) e.at = Date.now() - dayTTL(ds) + 5000; })
+      .finally(() => { for (const e of list) e.busy = false; });
+  }
+  dayDue.clear();
+}
+const recEntry = (cam, t) => { const e = dayData(cam, t); return {at: e.at, list: e.rec}; };
 // Motion events; end is 0 while the motion goes on.
-const evCache = {};
-const evEntry = (cam, t) => dayEntry(evCache, 'events', cam, t,
-  r => r.events.map(x => ({start: Date.parse(x.start), end: x.end ? Date.parse(x.end) : 0})));
+const evEntry = (cam, t) => { const e = dayData(cam, t); return {at: e.at, list: e.ev}; };
+const parseEv = x => ({start: Date.parse(x.start), end: x.end ? Date.parse(x.end) : 0});
+// Puts an event into a day's list, unless the list already has a newer
+// state of it (ended, where this one is still going on).
+function mergeEv(e, v) {
+  const i = e.ev.findIndex(o => o.start === v.start);
+  if (i < 0) { e.ev.push(v); e.ev.sort((a, b) => a.start - b.start); }
+  else if (v.end || !e.ev[i].end) e.ev[i] = v;
+}
+// Events heard from the status poll lately: a list fetched while they came
+// in may not have them yet.
+let pushed = [];
+function applyMotion(m) {
+  if (m.reset && motionCursor) for (const e of Object.values(dayCache)) e.at = 0; // changes were missed: read the lists again
+  motionCursor = m.cursor;
+  const now = Date.now();
+  pushed = pushed.filter(p => now - p.at < 60000);
+  for (const x of m.events) {
+    const v = parseEv(x), e = dayCache[x.camera + '|' + dayStart(v.start)];
+    pushed.push({cam: x.camera, ev: v, at: now});
+    if (e && e.at) mergeEv(e, v);
+  }
+  if (m.events.length) cacheVer++;
+}
 const findRec = (list, t) => list.find(r => t >= r.start && t < r.end) || list.find(r => r.start > t && r.start - t < 3000);
 
 /* ---------- clock: live or a moment in the past ---------- */
@@ -715,9 +760,13 @@ function syncCell(c, now, rate) {
   if (!playing && !v.paused) v.pause();
 }
 setInterval(tick, 250);
-// A hidden page downloads no video; on return the players open anew, live
-// ones at the newest moment instead of catching up on what was missed.
-document.addEventListener('visibilitychange', () => { if (document.hidden) cells.forEach(unload); });
+// A hidden page downloads no video and polls nothing; on return the players
+// open anew, live ones at the newest moment instead of catching up on what
+// was missed.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) cells.forEach(unload);
+  else if (!$('app').classList.contains('hide')) refreshStatus(); // the 5 s poll paused while hidden
+});
 
 /* ---------- timeline ---------- */
 // The timeline shows tlSpan milliseconds starting at tlStart. The wheel zooms

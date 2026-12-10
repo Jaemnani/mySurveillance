@@ -96,13 +96,11 @@ func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
 
 	sub, _ := fs.Sub(webFS, "web")
-	static := http.FileServerFS(sub)
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		// The UI ships inside the program; make browsers re-check it so a new
-		// build shows up on a plain reload.
-		w.Header().Set("Cache-Control", "no-cache")
-		static.ServeHTTP(w, r)
-	})
+	files, err := loadStatic(sub)
+	if err != nil {
+		panic(err) // built into the program: cannot fail
+	}
+	mux.HandleFunc("GET /", serveStatic(files))
 
 	mux.HandleFunc("POST /api/v1/login", a.handleLogin)
 	mux.HandleFunc("POST /api/v1/logout", a.auth(a.handleLogout))
@@ -120,6 +118,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/discover", a.auth(a.handleDiscover))
 	mux.HandleFunc("POST /api/v1/discover/onvif", a.auth(a.handleONVIFStream))
 	mux.HandleFunc("GET /api/v1/recordings", a.auth(a.handleRecordings))
+	mux.HandleFunc("GET /api/v1/timeline", a.auth(a.handleTimeline))
 	mux.HandleFunc("GET /api/v1/events", a.auth(a.handleEvents))
 	mux.HandleFunc("GET /api/v1/tunnel", a.auth(a.handleGetTunnel))
 	mux.HandleFunc("PUT /api/v1/tunnel", a.auth(a.handlePutTunnel))
@@ -290,13 +289,24 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		cams = append(cams, o)
 	}
-	writeJSON(w, 200, map[string]any{
+	out := map[string]any{
 		"version":    version,
 		"serverTime": time.Now(),
 		"ffmpeg":     a.ffmpeg != "",
 		"cameras":    cams,
 		"storage":    a.store.Status(),
-	})
+	}
+	// ?motion=<cursor> also returns the motion events that started or ended
+	// since the previous poll (an empty cursor just starts the feed).
+	if q := r.URL.Query(); q.Has("motion") {
+		next, evs, reset := a.events.Since(q.Get("motion"))
+		list := []eventOut{}
+		for _, ev := range evs {
+			list = append(list, newEventOut(ev, true))
+		}
+		out["motion"] = map[string]any{"cursor": next, "events": list, "reset": reset}
+	}
+	writeJSON(w, 200, out)
 }
 
 type settings struct {
@@ -384,14 +394,81 @@ func (a *App) handleRecordings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "from/to 는 RFC3339 시각이어야 합니다")
 		return
 	}
+	writeJSON(w, 200, map[string]any{"camera": cam, "recordings": recordingsIn(a.Config().StorageDir, cam, from, to)})
+}
+
+// recordingsIn lists a camera's recordings overlapping [from, to); a zero
+// time leaves that side open.
+func recordingsIn(storageDir, cam string, from, to time.Time) []Recording {
 	out := []Recording{}
-	for _, rec := range listRecordings(a.Config().StorageDir, cam) {
+	for _, rec := range listRecordings(storageDir, cam) {
 		if (!from.IsZero() && rec.End.Before(from)) || (!to.IsZero() && !rec.Start.Before(to)) {
 			continue
 		}
 		out = append(out, rec)
 	}
-	writeJSON(w, 200, map[string]any{"camera": cam, "recordings": out})
+	return out
+}
+
+// maxTimelineCameras bounds one timeline request.
+const maxTimelineCameras = 64
+
+// handleTimeline returns what the viewer's timeline draws, recordings and
+// motion events, for several cameras in one request:
+// ?camera=a&camera=b&from=RFC3339&to=RFC3339 (at most 31 days).
+func (a *App) handleTimeline(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	cams := q["camera"]
+	if len(cams) == 0 || len(cams) > maxTimelineCameras {
+		writeErr(w, 400, "camera 값이 필요합니다")
+		return
+	}
+	for _, c := range cams {
+		if !camIDRe.MatchString(c) {
+			writeErr(w, 400, "잘못된 camera 값입니다")
+			return
+		}
+	}
+	from, err1 := time.Parse(time.RFC3339, q.Get("from"))
+	to, err2 := time.Parse(time.RFC3339, q.Get("to"))
+	if errors.Join(err1, err2) != nil || !from.Before(to) || to.Sub(from) > maxEventRange {
+		writeErr(w, 400, "from/to 는 31일 이내의 RFC3339 시각이어야 합니다")
+		return
+	}
+	type camTimeline struct {
+		Recordings []Recording `json:"recordings"`
+		Events     []eventOut  `json:"events"`
+	}
+	dir := a.Config().StorageDir
+	out := map[string]camTimeline{}
+	for _, c := range cams {
+		t := camTimeline{Recordings: recordingsIn(dir, c, from, to), Events: []eventOut{}}
+		for _, ev := range a.events.List(dir, c, from.Local(), to.Local()) {
+			t.Events = append(t.Events, newEventOut(ev, false))
+		}
+		out[c] = t
+	}
+	writeJSON(w, 200, map[string]any{"cameras": out})
+}
+
+// eventOut is a motion event as the API shows it.
+type eventOut struct {
+	Camera string     `json:"camera,omitempty"`
+	Start  time.Time  `json:"start"`
+	End    *time.Time `json:"end,omitempty"` // missing while the motion goes on
+	Peak   float64    `json:"peak"`
+	Cells  Grid       `json:"cells"`
+}
+
+func newEventOut(ev MotionEvent, withCam bool) eventOut {
+	e := eventOut{Start: ev.Start, Peak: ev.Peak, Cells: ev.Cells}
+	if withCam {
+		e.Camera = ev.Cam
+	}
+	if !ev.End.IsZero() {
+		e.End = &ev.End
+	}
+	return e
 }
 
 func (a *App) handleRecFile(w http.ResponseWriter, r *http.Request) {
@@ -437,19 +514,9 @@ func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "from/to 는 31일 이내의 RFC3339 시각이어야 합니다")
 		return
 	}
-	type event struct {
-		Start time.Time  `json:"start"`
-		End   *time.Time `json:"end,omitempty"` // missing while the motion goes on
-		Peak  float64    `json:"peak"`
-		Cells Grid       `json:"cells"`
-	}
-	out := []event{}
+	out := []eventOut{}
 	for _, ev := range a.events.List(a.Config().StorageDir, cam, from.Local(), to.Local()) {
-		e := event{Start: ev.Start, Peak: ev.Peak, Cells: ev.Cells}
-		if !ev.End.IsZero() {
-			e.End = &ev.End
-		}
-		out = append(out, e)
+		out = append(out, newEventOut(ev, false))
 	}
 	writeJSON(w, 200, map[string]any{"camera": cam, "events": out})
 }
