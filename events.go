@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -26,9 +28,56 @@ var eventFileRe = regexp.MustCompile(`^(\d{8})\.jsonl$`)
 type EventStore struct {
 	mu   sync.Mutex
 	open map[string]MotionEvent // camera id -> the event going on
+	// The latest starts and ends, numbered, for viewers to pick up with
+	// their status poll instead of asking for every camera's list again.
+	// epoch tells this run's numbers from an earlier run's.
+	epoch  string
+	seq    uint64
+	recent []eventChange
 }
 
-func newEventStore() *EventStore { return &EventStore{open: map[string]MotionEvent{}} }
+type eventChange struct {
+	seq uint64
+	ev  MotionEvent
+}
+
+// maxRecentEvents is how many changes are kept for Since; a viewer that
+// missed more starts over with the lists.
+const maxRecentEvents = 256
+
+func newEventStore() *EventStore {
+	return &EventStore{open: map[string]MotionEvent{}, epoch: strconv.FormatInt(time.Now().UnixNano(), 36)}
+}
+
+// note numbers a change; the caller holds s.mu.
+func (s *EventStore) note(ev MotionEvent) {
+	s.seq++
+	s.recent = append(s.recent, eventChange{s.seq, ev})
+	if len(s.recent) > maxRecentEvents {
+		s.recent = append(s.recent[:0], s.recent[len(s.recent)-maxRecentEvents:]...)
+	}
+}
+
+// Since returns the events that started or ended after cursor (from an
+// earlier call) and the cursor to pass next time. reset means the changes
+// since cursor are not all known (another run, or too many): the caller
+// should read the lists again.
+func (s *EventStore) Since(cursor string) (next string, evs []MotionEvent, reset bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next = s.epoch + "-" + strconv.FormatUint(s.seq, 10)
+	epoch, num, _ := strings.Cut(cursor, "-")
+	seq, err := strconv.ParseUint(num, 10, 64)
+	if err != nil || epoch != s.epoch || seq > s.seq || (len(s.recent) > 0 && seq+1 < s.recent[0].seq) {
+		return next, nil, true
+	}
+	for _, c := range s.recent {
+		if c.seq > seq {
+			evs = append(evs, c.ev)
+		}
+	}
+	return next, evs, false
+}
 
 // Add records an event that started (End is zero) or ended.
 func (s *EventStore) Add(storageDir string, ev MotionEvent) error {
@@ -39,6 +88,7 @@ func (s *EventStore) Add(storageDir string, ev MotionEvent) error {
 	defer s.mu.Unlock()
 	if ev.End.IsZero() {
 		s.open[ev.Cam] = ev
+		s.note(ev)
 		return nil
 	}
 	if o, ok := s.open[ev.Cam]; ok && o.Start.Equal(ev.Start) {
@@ -65,7 +115,10 @@ func (s *EventStore) Add(storageDir string, ev MotionEvent) error {
 		}
 	}
 	_, err = f.Write(append(line, '\n'))
-	return errors.Join(err, f.Close())
+	if err = errors.Join(err, f.Close()); err == nil {
+		s.note(ev)
+	}
+	return err
 }
 
 // List returns a camera's events that overlap [from, to), oldest first,

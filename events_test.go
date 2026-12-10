@@ -125,3 +125,70 @@ func TestHandleEvents(t *testing.T) {
 		}
 	}
 }
+
+// Viewers pick up started and ended events from the change feed; a cursor
+// from another run, or one too far behind, asks them to read the lists again.
+func TestEventFeed(t *testing.T) {
+	dir := t.TempDir()
+	s := newEventStore()
+	cur, evs, reset := s.Since("")
+	if !reset || len(evs) != 0 {
+		t.Fatalf("first call: %v %v", evs, reset)
+	}
+	t0 := time.Now().Truncate(time.Second)
+	s.Add(dir, MotionEvent{Cam: "cam-a", Start: t0})
+	s.Add(dir, MotionEvent{Cam: "cam-a", Start: t0, End: t0.Add(5 * time.Second)})
+	next, evs, reset := s.Since(cur)
+	if reset || len(evs) != 2 || !evs[0].End.IsZero() || evs[1].End.IsZero() {
+		t.Fatalf("changes %+v reset %v", evs, reset)
+	}
+	if _, evs, reset := s.Since(next); reset || len(evs) != 0 {
+		t.Fatalf("nothing new, got %+v %v", evs, reset)
+	}
+	if _, _, reset := newEventStore().Since(next); !reset {
+		t.Error("a cursor from another run was accepted")
+	}
+	for i := 0; i < maxRecentEvents+5; i++ {
+		s.Add(dir, MotionEvent{Cam: "cam-b", Start: t0.Add(time.Duration(i) * time.Second)})
+	}
+	if _, evs, reset := s.Since(next); !reset || len(evs) != 0 {
+		t.Errorf("missed changes not reported: %d %v", len(evs), reset)
+	}
+}
+
+func TestHandleTimeline(t *testing.T) {
+	dir := t.TempDir()
+	a := &App{events: newEventStore(), cfg: Config{StorageDir: dir}}
+	t0 := time.Now().Add(-time.Hour).Truncate(time.Second)
+	os.MkdirAll(filepath.Join(dir, recSubdir, "cam-a"), 0o755)
+	os.WriteFile(filepath.Join(dir, recSubdir, "cam-a", t0.Format(recTimeFmt)+".mp4"), []byte("x"), 0o644)
+	a.events.Add(dir, MotionEvent{Cam: "cam-b", Start: t0, End: t0.Add(10 * time.Second)})
+
+	get := func(q string) (int, string) {
+		w := httptest.NewRecorder()
+		a.handleTimeline(w, httptest.NewRequest("GET", "/api/v1/timeline?"+q, nil))
+		return w.Code, w.Body.String()
+	}
+	from, to := t0.Add(-time.Minute).UTC().Format(time.RFC3339), time.Now().Add(time.Minute).UTC().Format(time.RFC3339)
+	code, body := get("camera=cam-a&camera=cam-b&camera=cam-c&from=" + from + "&to=" + to)
+	var res struct {
+		Cameras map[string]struct {
+			Recordings []json.RawMessage `json:"recordings"`
+			Events     []json.RawMessage `json:"events"`
+		} `json:"cameras"`
+	}
+	if code != 200 || json.Unmarshal([]byte(body), &res) != nil || len(res.Cameras) != 3 ||
+		len(res.Cameras["cam-a"].Recordings) != 1 || len(res.Cameras["cam-b"].Events) != 1 ||
+		res.Cameras["cam-c"].Events == nil || strings.Contains(body, "null") {
+		t.Fatalf("%d %s", code, body)
+	}
+	for _, q := range []string{
+		"from=" + from + "&to=" + to,
+		"camera=cam-a&camera=../x&from=" + from + "&to=" + to,
+		"camera=cam-a&from=2026-01-01T00:00:00Z&to=2026-03-01T00:00:00Z",
+	} {
+		if code, _ := get(q); code != 400 {
+			t.Errorf("%s: %d", q, code)
+		}
+	}
+}
