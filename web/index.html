@@ -842,12 +842,14 @@ function drawTimeline(cams, ws, s, width, now) {
   // The camera names get a column of their own on the left, as wide as the
   // longest name of any camera, so every row's time axis starts at the same
   // place whatever is on screen. A narrow timeline leaves out the part in
-  // brackets (the address), then cuts what still does not fit.
+  // brackets (the address), then cuts what still does not fit. The column is
+  // measured in the largest name font, so it keeps its width when the rows
+  // grow or shrink; rows too short to read leave it blank.
   const camName = cam => (camById(cam) || {}).name || cam, nameFont = Math.min(11, rh - 3) + 'px system-ui,sans-serif';
+  const all = [...(status ? status.cameras.map(c => c.name) : []), ...cams.map(camName)];
   let gw = 0, label = camName;
-  if (rh >= 10) {
-    g.font = nameFont;
-    const all = [...(status ? status.cameras.map(c => c.name) : []), ...cams.map(camName)];
+  if (all.length) {
+    g.font = '11px system-ui,sans-serif';
     const short = t => t.replace(/\s*\([^)]*\)\s*$/, '') || t, widest = list => Math.max(...list.map(t => g.measureText(t).width)) + 10;
     const max = Math.round(width * .2), brief = innerWidth < 560 || widest(all) > max; // a phone shows the names alone
     gw = Math.ceil(Math.min(max, widest(brief ? all.map(short) : all)));
@@ -908,7 +910,7 @@ function drawTimeline(cams, ws, s, width, now) {
     const d1 = new Date(ws);
     g.fillStyle = col('--text'); g.fillText((d1.getMonth() + 1) + '/' + d1.getDate(), 5, h - 5);
     g.font = nameFont; g.textBaseline = 'middle';
-    cams.forEach((cam, i) => g.fillText(label(cam), 5, 2 + i * rh + rh / 2 + .5));
+    if (rh >= 10) cams.forEach((cam, i) => g.fillText(label(cam), 5, 2 + i * rh + rh / 2 + .5));
     g.font = '11px system-ui,sans-serif'; g.textBaseline = 'alphabetic';
   }
   for (const t of ticks) {
