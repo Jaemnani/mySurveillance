@@ -66,6 +66,11 @@ h3{margin:0 0 8px;font-size:16px}
 #grid.cover .cell video{object-fit:cover}
 #grid.solo .cell{display:none}
 #grid.solo .cell.solo{display:block;grid-column:1/-1;grid-row:1/-1}
+/* an orange frame while the camera sees motion; white for a moment after
+   jumping to one of its events */
+.cell::after{content:"";position:absolute;inset:0;border:2px solid transparent;pointer-events:none;transition:border-color .2s}
+.cell.motion::after{border-color:var(--ev)}
+.cell.hl::after{border-color:#fff}
 .cell .tag{position:absolute;left:6px;top:6px;background:#000a;border-radius:6px;padding:2px 8px;font-size:13px;max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none}
 .cell .tools{position:absolute;right:6px;top:6px;display:flex;gap:4px;opacity:0;transition:opacity .15s}
 .cell:hover .tools,.cell .tools:focus-within,#grid.edit .cell .tools{opacity:1}
@@ -80,11 +85,7 @@ h3{margin:0 0 8px;font-size:16px}
 #bar{background:var(--panel);border-top:1px solid var(--line);padding:8px 12px calc(8px + env(safe-area-inset-bottom))}
 #tl{position:relative;height:44px;background:var(--bg);border:1px solid var(--line);border-radius:10px;cursor:pointer;overflow:hidden;touch-action:none;user-select:none}
 #tl.grabbing{cursor:grabbing}
-#tl .rng{position:absolute;top:6px;height:8px;background:var(--accent);opacity:.8;min-width:1px;border-radius:2px}
-#tl .ev{position:absolute;top:15px;height:7px;background:var(--ev);min-width:3px;border-radius:2px;pointer-events:none}
-#tl .future{position:absolute;top:0;bottom:0;right:0;background:repeating-linear-gradient(135deg,#0000 0 6px,#ffffff0d 6px 12px)}
-#tl .tick{position:absolute;bottom:0;font-size:11px;color:var(--dim);border-left:1px solid var(--line);padding-left:4px;height:24px;line-height:28px;white-space:nowrap;pointer-events:none}
-#tl .tick.day{color:var(--text);border-left-color:var(--dim);height:100%;display:flex;align-items:flex-end;line-height:20px}
+#tl canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #tl .cur{position:absolute;top:0;bottom:0;width:2px;background:#fff;pointer-events:none;box-shadow:0 0 0 1px #0008}
 #tl .cur::before{content:"";position:absolute;left:-4px;top:-1px;width:10px;height:10px;border-radius:50%;background:#fff}
 #ctl{display:grid;grid-template-columns:1fr auto 1fr;grid-template-areas:"left mid right";align-items:center;gap:8px 12px;margin-top:8px}
@@ -639,7 +640,7 @@ function tick() {
     }
     if (mode === 'play' && T > now - LIVE_EDGE) goLive();
   }
-  for (const c of cells) syncCell(c, now, rate);
+  for (const c of cells) { syncCell(c, now, rate); markMotion(c, now); }
   drawClock(now);
 }
 const hiddenCell = c => solo >= 0 && c.idx !== solo;
@@ -651,6 +652,12 @@ function liveUrl(c, cam, now) {
   const many = solo < 0 && cells.filter(x => x.cam).length > 1;
   const low = !layout.hq && many && c.z <= 1 && c.video.muted && cam.liveSubUrl && now > c.subBadUntil;
   return low ? cam.liveSubUrl : cam.liveUrl;
+}
+// A cell gets an orange frame while its camera sees motion at the moment shown.
+function markMotion(c, now) {
+  const at = mode === 'live' ? now : T;
+  const on = !!c.cam && !hiddenCell(c) && evEntry(c.cam, at).list.some(v => at >= v.start && at <= (v.end || now));
+  if (c.box.classList.contains('motion') !== on) c.box.classList.toggle('motion', on);
 }
 function syncCell(c, now, rate) {
   const cam = camById(c.cam), v = c.video;
@@ -718,7 +725,13 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) cells
 const PLAY_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M8 5.2v13.6a.6.6 0 0 0 .92.5l10.6-6.8a.6.6 0 0 0 0-1L8.92 4.7A.6.6 0 0 0 8 5.2z" fill="currentColor"/></svg>', PAUSE_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1.2" fill="currentColor"/><rect x="13.5" y="5" width="4" height="14" rx="1.2" fill="currentColor"/></svg>';
 const HOUR = 3600000, MIN_SPAN = 5 * 60000, MAX_SPAN = 7 * DAY;
 let tlSig = '', tlSpan = DAY, tlStart = dayStart(Date.now()), tlFree = false, dragging = false;
-let tlEvents = []; // motion events drawn on the timeline now
+let tlEvents = []; // motion events drawn on the timeline now, with their camera and row
+let tlRows = {cams: [], h: 16}; // the cameras with a row on the timeline, and the row height
+const TL_AXIS = 18; // the strip with the time labels, below the rows
+// One row per camera on screen; only the one shown alone gets a row then.
+function tlCams() {
+  return [...new Set((solo >= 0 ? [cells[solo]] : cells).map(c => c && c.cam).filter(Boolean))];
+}
 const STEPS = [60000, 2 * 60000, 5 * 60000, 10 * 60000, 15 * 60000, 30 * 60000, HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY];
 const hhmm = d => pad(d.getHours()) + ':' + pad(d.getMinutes());
 const spanLabel = ms => ms < HOUR ? Math.round(ms / 60000) + '분' : ms <= DAY ? +(ms / HOUR).toFixed(1) + '시간' : +(ms / DAY).toFixed(1) + '일';
@@ -743,38 +756,94 @@ function drawClock(now) {
   if (!tlFree && !dragging && (T < tlStart || T > tlStart + tlSpan)) // keep the clock in view
     tlStart = tlSpan === DAY && tlStart === dayStart(tlStart) ? dayStart(T) // an untouched day view turns the page
       : T - tlSpan * (mode === 'live' ? 0.9 : 0.15);
-  const ws = tlStart, s = tlSpan, tl = $('tl'), width = tl.clientWidth || 1;
-  const sig = [ws, s, cacheVer, cells.map(c => c.cam).join(), Math.floor(now / 10000), width].join('|');
-  if (sig !== tlSig) {
-    tlSig = sig;
-    const kids = [];
-    for (const cam of new Set(cells.map(c => c.cam).filter(Boolean)))
-      for (let day = dayStart(ws); day < ws + s; day += DAY)
-        for (const r of recEntry(cam, day).list) {
-          const a = Math.max(r.start, ws), b = Math.min(r.end, ws + s);
-          if (b > a) kids.push(el('div', {className: 'rng', style: 'left:' + (a - ws) / s * 100 + '%;width:' + (b - a) / s * 100 + '%'}));
-        }
-    tlEvents = [];
-    for (const cam of new Set(cells.map(c => c.cam).filter(Boolean)))
-      for (let day = dayStart(ws); day < ws + s; day += DAY)
-        for (const v of evEntry(cam, day).list) {
-          const a = Math.max(v.start, ws), b = Math.min(v.end || now, ws + s);
-          if (b < a) continue;
-          tlEvents.push(v);
-          kids.push(el('div', {className: 'ev', style: 'left:' + (a - ws) / s * 100 + '%;width:' + (b - a) / s * 100 + '%'}));
-        }
-    if (now < ws + s) kids.push(el('div', {className: 'future', style: 'left:' + Math.max(0, now - ws) / s * 100 + '%'}));
-    const step = STEPS.find(x => x / s * width >= 64) || DAY, d0 = dayStart(ws);
-    for (let t = d0 + Math.ceil((ws - d0) / step) * step; t < ws + s; t += step) {
-      const d2 = new Date(t), midnight = d2.getHours() === 0 && d2.getMinutes() === 0;
-      kids.push(el('div', {className: 'tick' + (midnight ? ' day' : ''), style: 'left:' + (t - ws) / s * 100 + '%',
-        textContent: midnight ? (d2.getMonth() + 1) + '/' + d2.getDate() : hhmm(d2)}));
-    }
-    kids.push(el('div', {className: 'cur', id: 'tlCur'}));
-    tl.replaceChildren(...kids);
-  }
+  const ws = tlStart, s = tlSpan, tl = $('tl'), width = tl.clientWidth || 1, cams = tlCams();
+  const sig = [ws, s, cacheVer, cams.join(), Math.floor(now / 10000), width, innerWidth < 560].join('|');
+  if (sig !== tlSig) { tlSig = sig; drawTimeline(cams, ws, s, width, now); }
   const cur = $('tlCur');
   if (cur) { cur.style.left = 'calc(' + (T - ws) / s * 100 + '% - 1px)'; cur.classList.toggle('hide', T < ws || T > ws + s); }
+}
+// The timeline is one canvas, redrawn only when what it shows changes. Each
+// camera gets a row: recorded time in blue, motion in orange; spans closer
+// than a pixel are drawn as one, so a busy week stays cheap to draw.
+function drawTimeline(cams, ws, s, width, now) {
+  const tl = $('tl'), n = Math.max(1, cams.length);
+  const rh = Math.max(5, Math.min(16, Math.floor((innerWidth < 560 ? 44 : 84) / n)));
+  const h = n * rh + 4 + TL_AXIS, dpr = window.devicePixelRatio || 1;
+  tlRows = {cams, h: rh};
+  if (tl.style.height !== h + 'px') tl.style.height = h + 'px';
+  let cv = tl.querySelector('canvas');
+  if (!cv) { cv = el('canvas'); tl.prepend(cv); }
+  if (!$('tlCur')) tl.append(el('div', {className: 'cur', id: 'tlCur'}));
+  cv.width = Math.round(width * dpr); cv.height = Math.round(h * dpr);
+  const g = cv.getContext('2d'), css = getComputedStyle(document.documentElement), col = v => css.getPropertyValue(v).trim();
+  g.scale(dpr, dpr);
+  const X = t => (t - ws) / s * width;
+  const bars = (spans, y, color, minW) => {
+    g.fillStyle = color;
+    let a = null, b = 0;
+    const put = () => { if (a !== null) g.fillRect(a, y, Math.max(minW, b - a), rh - 2); };
+    for (const [x0, x1] of spans) {
+      if (a !== null && x0 <= b + 1) b = Math.max(b, x1);
+      else { put(); a = x0; b = x1; }
+    }
+    put();
+  };
+  // time grid
+  const step = STEPS.find(x => x / s * width >= 64) || DAY, d0 = dayStart(ws), ticks = [];
+  for (let t = d0 + Math.ceil((ws - d0) / step) * step; t < ws + s; t += step) ticks.push(t);
+  for (const t of ticks) {
+    const d2 = new Date(t), midnight = d2.getHours() === 0 && d2.getMinutes() === 0, x = Math.round(X(t)) + .5;
+    g.fillStyle = midnight ? col('--dim') : col('--line');
+    g.fillRect(x - .5, midnight ? 0 : h - TL_AXIS, 1, midnight ? h : TL_AXIS);
+    if (!midnight) { g.fillStyle = '#ffffff0a'; g.fillRect(x - .5, 0, 1, h - TL_AXIS); }
+  }
+  tlEvents = [];
+  cams.forEach((cam, i) => {
+    const y = 2 + i * rh, recs = [], evs = [];
+    for (let day = dayStart(ws); day < ws + s; day += DAY) {
+      for (const r of recEntry(cam, day).list) {
+        const a = Math.max(r.start, ws), b = Math.min(r.end, ws + s);
+        if (b > a) recs.push([X(a), X(b)]);
+      }
+      for (const v of evEntry(cam, day).list) {
+        const a = Math.max(v.start, ws), b = Math.min(v.end || now, ws + s);
+        if (b < a) continue;
+        evs.push([X(a), X(b)]);
+        tlEvents.push({start: v.start, end: v.end, cam, row: i});
+      }
+    }
+    if (i % 2) { g.fillStyle = '#ffffff07'; g.fillRect(0, y, width, rh); }
+    g.globalAlpha = .55; bars(recs, y + 1, col('--accent'), 1); g.globalAlpha = 1;
+    bars(evs, y + 1, col('--ev'), 3);
+  });
+  if (now < ws + s) { g.fillStyle = '#ffffff0b'; g.fillRect(Math.max(0, X(now)), 0, width, h); }
+  // camera names, where the rows are tall enough to read them
+  if (rh >= 10 && cams.length > 1) {
+    g.font = Math.min(11, rh - 3) + 'px system-ui,sans-serif'; g.textBaseline = 'middle';
+    cams.forEach((cam, i) => {
+      const name = (camById(cam) || {}).name || cam, w = g.measureText(name).width + 8, y = 2 + i * rh;
+      g.fillStyle = '#0009'; g.fillRect(0, y + 1, w, rh - 2);
+      g.fillStyle = col('--text'); g.fillText(name, 4, y + rh / 2 + .5);
+    });
+  }
+  g.font = '11px system-ui,sans-serif'; g.textBaseline = 'alphabetic';
+  for (const t of ticks) {
+    const d2 = new Date(t), midnight = d2.getHours() === 0 && d2.getMinutes() === 0;
+    g.fillStyle = midnight ? col('--text') : col('--dim');
+    g.fillText(midnight ? (d2.getMonth() + 1) + '/' + d2.getDate() : hhmm(d2), Math.round(X(t)) + 4, h - 5);
+  }
+}
+// The row under the pointer, or -1 below the rows (the time labels).
+function tlRowAt(clientY) {
+  const r = $('tl').getBoundingClientRect(), i = Math.floor((clientY - r.top - 2) / tlRows.h);
+  return i >= 0 && i < tlRows.cams.length ? i : -1;
+}
+// A camera's cells light up for a moment, to show where an event happened.
+function flashCam(cam) {
+  for (const c of cells) if (c.cam === cam) {
+    c.box.classList.add('hl'); clearTimeout(c.hlTimer);
+    c.hlTimer = setTimeout(() => c.box.classList.remove('hl'), 2500);
+  }
 }
 function tlSeek(e) {
   const r = $('tl').getBoundingClientRect();
@@ -794,20 +863,22 @@ $('tl').onpointermove = e => {
   grab.moved = true; $('tl').classList.add('grabbing');
   setWindow(grab.start - dx / ($('tl').clientWidth || 1) * tlSpan, tlSpan);
 };
-// The motion event under the pointer, allowing a few pixels around short ones.
-function eventAt(clientX) {
+// The motion event under the pointer, allowing a few pixels around short
+// ones: in the camera row pointed at, or in any row below them.
+function eventAt(clientX, clientY) {
   const r = $('tl').getBoundingClientRect(), t = tlStart + (clientX - r.left) / r.width * tlSpan, slack = 6 / r.width * tlSpan, now = Date.now();
+  const row = tlRowAt(clientY);
   let best = null;
   for (const v of tlEvents)
-    if (t >= v.start - slack && t <= (v.end || now) + slack && (!best || Math.abs(t - v.start) < Math.abs(t - best.start))) best = v;
+    if ((row < 0 || v.row === row) && t >= v.start - slack && t <= (v.end || now) + slack && (!best || Math.abs(t - v.start) < Math.abs(t - best.start))) best = v;
   return best && {ev: best, intoStart: (t - best.start) / tlSpan * r.width}; // intoStart: pixels past the start
 }
 // A click on an event plays it from 3 s before it starts; further inside a
 // long event it goes to the moment clicked, like anywhere else.
 $('tl').onpointerup = e => {
   if (grab && !grab.moved) {
-    const hit = eventAt(e.clientX);
-    if (hit && hit.intoStart <= 12) seek(hit.ev.start - 3000); else tlSeek(e);
+    const hit = eventAt(e.clientX, e.clientY);
+    if (hit && hit.intoStart <= 12) { seek(hit.ev.start - 3000); flashCam(hit.ev.cam); } else tlSeek(e);
   }
   endGrab();
 };
@@ -822,16 +893,17 @@ $('tl').addEventListener('wheel', e => {
 const zoomAtClock = f => () => { const inView = T >= tlStart && T <= tlStart + tlSpan; zoomTimeline(f, inView ? (T - tlStart) / tlSpan : 0.5); };
 $('zIn').onclick = zoomAtClock(0.5); $('zOut').onclick = zoomAtClock(2);
 const jump = ms => () => seek(T + ms);
-// Previous / next motion on any camera on screen, looking back as far as the
-// oldest recording and forward up to now, 30 days per request (the server
-// reads at most 31). Jumps land 3 s before the event, so "current" is taken
-// as 3 s ahead.
+// Previous / next motion on the cameras on screen (only the one shown alone,
+// if so), looking back as far as the oldest recording and forward up to now,
+// 30 days per request (the server reads at most 31). Jumps land 3 s before
+// the event, so "current" is taken as 3 s ahead.
 async function gotoEvent(dir) {
-  const shown = [...new Set(cells.map(c => c.cam).filter(Boolean))];
+  const shown = tlCams();
   if (!shown.length) return;
   const at = (mode === 'live' ? Date.now() : T) + 3000, now = Date.now();
-  const find = async (from, to) => (await Promise.all(shown.map(cam => api('events' + rangeQuery(cam, from, to)).then(r => r.events))))
-    .flat().map(x => Date.parse(x.start)).filter(t => dir < 0 ? t < at - 1000 : t > at + 500);
+  const find = async (from, to) => (await Promise.all(shown.map(cam => api('events' + rangeQuery(cam, from, to))
+    .then(r => r.events.map(x => ({t: Date.parse(x.start), cam}))))))
+    .flat().filter(x => dir < 0 ? x.t < at - 1000 : x.t > at + 500);
   const oldest = status && status.storage.oldest ? Date.parse(status.storage.oldest) - DAY : at - 365 * DAY;
   let starts = [];
   try {
@@ -839,7 +911,8 @@ async function gotoEvent(dir) {
     else for (let from = at; from < now && !starts.length; from += 30 * DAY) starts = await find(from, Math.min(now + 1000, from + 30 * DAY));
   } catch (e) { toast('움직임 기록을 불러오지 못했습니다: ' + e.message); return; }
   if (!starts.length) { toast(dir < 0 ? '이전 움직임이 없습니다.' : '이후 움직임이 없습니다.'); return; }
-  seek((dir < 0 ? Math.max(...starts) : Math.min(...starts)) - 3000);
+  const ev = starts.reduce((a, b) => (dir < 0 ? b.t > a.t : b.t < a.t) ? b : a);
+  seek(ev.t - 3000); flashCam(ev.cam);
 }
 $('bEvPrev').onclick = () => gotoEvent(-1); $('bEvNext').onclick = () => gotoEvent(1);
 $('bM60').onclick = jump(-60000); $('bM10').onclick = jump(-10000); $('bP10').onclick = jump(10000); $('bP60').onclick = jump(60000);
@@ -905,8 +978,10 @@ for (const ev of ['resize', 'orientationchange', 'focusout']) addEventListener(e
 if (window.visualViewport) visualViewport.addEventListener('resize', pinTop);
 $('tl').addEventListener('pointermove', e => {
   const r = $('tl').getBoundingClientRect(), f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), d = new Date(tlStart + f * tlSpan), tip = $('tlTip');
-  const hit = eventAt(e.clientX), dur = hit && Math.max(1, Math.round(((hit.ev.end || Date.now()) - hit.ev.start) / 1000));
+  const hit = eventAt(e.clientX, e.clientY), dur = hit && Math.max(1, Math.round(((hit.ev.end || Date.now()) - hit.ev.start) / 1000));
+  const row = tlRowAt(e.clientY), cam = hit ? hit.ev.cam : row >= 0 && tlRows.cams.length > 1 ? tlRows.cams[row] : '';
   tip.textContent = (tlSpan > DAY ? (d.getMonth() + 1) + '/' + d.getDate() + ' ' : '') + hhmm(d) + ':' + pad(d.getSeconds())
+    + (cam ? ' · ' + ((camById(cam) || {}).name || cam) : '')
     + (hit ? ' · 움직임 ' + (dur < 60 ? dur + '초' : Math.round(dur / 60) + '분') + (hit.ev.end ? '' : ' (진행 중)') : '');
   tip.style.left = Math.min(r.width - 40, Math.max(40, f * r.width)) + 'px'; tip.classList.remove('hide');
 });
