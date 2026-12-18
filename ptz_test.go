@@ -396,3 +396,21 @@ func TestPTZStopAll(t *testing.T) {
 		t.Errorf("a move after StopAll: %v", err)
 	}
 }
+
+// A web page on the first port that answers anything with 200 is not taken
+// for the camera's ONVIF service.
+func TestPTZSkipsWebPage(t *testing.T) {
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("<html><body>camera web page</body></html>"))
+	}))
+	defer page.Close()
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`}
+	url := startFakePTZ(t, f)
+	_, pagePort, _ := net.SplitHostPort(page.Listener.Addr().String())
+	ptzPorts = append([]string{pagePort}, ptzPorts...)
+	m := newPTZManager()
+	m.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url}}})
+	if got, ok := ptzInfoWait(m, "c"); !ok || !got.Pan {
+		t.Errorf("got %+v %v", got, ok)
+	}
+}

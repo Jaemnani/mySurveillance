@@ -40,6 +40,7 @@ var (
 	ptzXAddrRe   = regexp.MustCompile(`(?s)<[\w:]*PTZ>.*?<[\w:]*XAddr>([^<]+)<`)
 	ptzProfileRe = regexp.MustCompile(`(?s)<[\w:]*Profiles[^>]*\stoken="([^"]+)"[^>]*>(.*?)</[\w:]*Profiles>`)
 	ptzPosRe     = regexp.MustCompile(`AbsolutePanTiltPositionSpace|RelativePanTiltTranslationSpace`)
+	capsRe       = regexp.MustCompile(`<[\w:]*GetCapabilitiesResponse[\s>]`)
 )
 
 // ptzPorts are where the ONVIF device service is looked for, in this order.
@@ -67,9 +68,12 @@ func ptzProbe(cam Camera) (ptzTarget, error) {
 	for _, port := range ptzPorts {
 		d := &url.URL{Scheme: "http", Host: net.JoinHostPort(u.Hostname(), port), Path: "/onvif/device_service"}
 		body, err := onvifCall(d.String(), t.user, t.pass, `<GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl"><Category>All</Category></GetCapabilities>`)
-		if err == nil {
+		if err == nil && capsRe.MatchString(body) {
 			caps, dev = body, d
 			break
+		}
+		if err == nil {
+			err = errors.New("ONVIF 응답이 아닙니다") // a web page answering anything with 200
 		}
 		if err == errONVIFAuth {
 			return ptzTarget{}, err
