@@ -77,6 +77,15 @@ h3{margin:0 0 8px;font-size:16px}
 .cell .tools{position:absolute;right:6px;top:6px;display:flex;gap:4px;opacity:0;transition:opacity .15s}
 .cell:hover .tools,.cell .tools:focus-within,#grid.edit .cell .tools{opacity:1}
 .cell .tools button,.cell .tools a{background:#000a;color:var(--text);border-radius:6px;padding:2px 8px;font-size:13px;text-decoration:none}
+.cell .ptz{position:absolute;right:8px;bottom:8px;display:flex;align-items:center;gap:6px;opacity:0;transition:opacity .15s}
+.cell:hover .ptz,.cell .ptz:focus-within,.cell .ptz.held{opacity:1}
+.cell .ptz .pad{display:grid;grid-template-columns:repeat(3,30px);grid-template-rows:repeat(3,30px);gap:2px;padding:4px;background:#000a;border-radius:50%}
+.cell .ptz .zoom{display:flex;flex-direction:column;gap:2px;padding:4px;background:#000a;border-radius:12px}
+.cell .ptz button{width:30px;height:30px;padding:0;border:0;border-radius:50%;background:transparent;color:#fff;display:inline-flex;align-items:center;justify-content:center;touch-action:none;-webkit-user-select:none;user-select:none}
+.cell .ptz button:hover{background:#ffffff26}
+.cell .ptz button.on{background:var(--accent)}
+.cell .ptz .u{grid-area:1/2}.cell .ptz .l{grid-area:2/1}.cell .ptz .r{grid-area:2/3}.cell .ptz .d{grid-area:3/2}
+#app.full .cell .ptz,#grid.edit .cell .ptz{display:none}
 .cell .msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:30px 12px;color:var(--dim);font-size:13px;pointer-events:none;word-break:break-all}
 .cell .edit{position:absolute;left:8px;right:8px;bottom:8px;display:none;gap:6px}
 #grid.edit .cell .edit{display:flex}
@@ -181,6 +190,8 @@ body{position:fixed;inset:0}
   #layoutBar .dim{display:none}
   #layoutBar #layoutDone{margin-left:auto}
   .cell .tools button:not(.unzoom),.cell .tools a{display:none}
+  .cell .ptz{display:none}
+  #grid.solo .cell.solo .ptz{display:flex;opacity:1}
   /* A cell enlarged by a double tap has room for its tools again, and the
      sound button is the only way to unmute a camera. */
   #grid.solo .cell.solo .tools{opacity:1}
@@ -430,7 +441,7 @@ function normalizeLayout() {
 let editing = false, solo = -1;
 const cells = []; // runtime state of each grid cell
 function buildGrid() {
-  cells.forEach(unload); cells.length = 0; solo = -1;
+  cells.forEach(c => { ptzStop(c); unload(c); }); cells.length = 0; solo = -1;
   normalizeLayout();
   const g = $('grid');
   g.style.gridTemplateColumns = 'repeat(' + layout.cols + ',minmax(0,1fr))';
@@ -443,6 +454,21 @@ function buildGrid() {
     const mute = el('button', {textContent: '소리 꺼짐', title: '이 화면의 소리 켜기/끄기'});
     mute.onclick = e => { e.stopPropagation(); video.muted = !video.muted; mute.textContent = video.muted ? '소리 꺼짐' : '소리 켜짐'; };
     const dl = el('a', {textContent: '내려받기', className: 'hide', title: '지금 보고 있는 구간의 녹화 파일'});
+    // Pan/tilt/zoom buttons, for a camera that can move: held to move, released to stop.
+    const ptzBtn = (cls, label, vec, path) => {
+      const b = el('button', {className: cls, title: label, ariaLabel: label, innerHTML: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + path + '</svg>'});
+      b.onpointerdown = e => { if (e.button) return; e.stopPropagation(); e.preventDefault(); b.setPointerCapture(e.pointerId); ptzStart(cell, b, vec); };
+      b.onpointerup = b.onpointercancel = b.onlostpointercapture = e => { e.stopPropagation(); ptzStop(cell); };
+      b.oncontextmenu = e => e.preventDefault(); // a long press on a phone
+      b.onclick = e => e.stopPropagation();
+      return b;
+    };
+    const ptzPad = el('div', {className: 'pad'},
+      ptzBtn('u', '위로', {y: PTZ_SPEED}, '<path d="M6 15l6-6 6 6"/>'), ptzBtn('l', '왼쪽으로', {x: -PTZ_SPEED}, '<path d="M15 6l-6 6 6 6"/>'),
+      ptzBtn('r', '오른쪽으로', {x: PTZ_SPEED}, '<path d="M9 6l6 6-6 6"/>'), ptzBtn('d', '아래로', {y: -PTZ_SPEED}, '<path d="M6 9l6 6 6-6"/>'));
+    const ptzZoom = el('div', {className: 'zoom'},
+      ptzBtn('zi', '확대', {zoom: PTZ_SPEED}, '<path d="M12 6v12M6 12h12"/>'), ptzBtn('zo', '축소', {zoom: -PTZ_SPEED}, '<path d="M6 12h12"/>'));
+    const ptz = el('div', {className: 'ptz hide'}, ptzPad, ptzZoom);
     dl.onclick = e => e.stopPropagation();
     const unzoom = el('button', {textContent: '확대 해제', className: 'unzoom hide'});
     const sel = el('select', {}, el('option', {value: '', textContent: '(비움)'}), ...(status ? status.cameras : []).map(c => el('option', {value: c.id, textContent: c.name})));
@@ -451,7 +477,7 @@ function buildGrid() {
     const big = el('button', {textContent: lc.big ? '작게' : '크게'});
     big.onclick = () => { layout.auto = false; layout.cells[i].big = !lc.big; saveLayout(); buildGrid(); };
     const box = el('div', {className: 'cell' + (lc.big ? ' big' : '')}, video, msg, tag,
-      el('div', {className: 'tools'}, unzoom, dl, mute), el('div', {className: 'edit'}, sel, big));
+      el('div', {className: 'tools'}, unzoom, dl, mute), el('div', {className: 'edit'}, sel, big), ptz);
     const toggleSolo = () => { solo = solo === i ? -1 : i; g.classList.toggle('solo', solo >= 0); cells.forEach((c, j) => c.box.classList.toggle('solo', j === solo)); };
     // Touch screens get no reliable dblclick (and .cell has touch-action:none),
     // so a double tap is detected here: two short, still taps close together.
@@ -459,7 +485,7 @@ function buildGrid() {
     box.addEventListener('pointerdown', e => {
       if (e.pointerType !== 'touch') return;
       touchAt = Date.now();
-      tap = e.isPrimary && !editing && !e.target.closest('.tools,.edit') ? {x: e.clientX, y: e.clientY, t: touchAt} : null;
+      tap = e.isPrimary && !editing && !e.target.closest('.tools,.edit,.ptz') ? {x: e.clientX, y: e.clientY, t: touchAt} : null;
     });
     box.addEventListener('pointermove', e => {
       if (tap && e.isPrimary && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 12) tap = null;
@@ -471,8 +497,8 @@ function buildGrid() {
       if (lastTap && now - lastTap.t < 350 && Math.hypot(t.x - lastTap.x, t.y - lastTap.y) < 40) { lastTap = null; toggleSolo(); }
       else lastTap = {x: t.x, y: t.y, t: now};
     });
-    box.ondblclick = e => { if (editing || e.target.closest('.tools') || Date.now() - touchAt < 800) return; toggleSolo(); };
-    const cell = {idx: i, cam: lc.cam, box, video, tag, msg, dl, hls: null, key: '', rec: null, loadedEnd: 0, retryAt: 0, z: 1, fails: [], subBadUntil: 0};
+    box.ondblclick = e => { if (editing || e.target.closest('.tools,.ptz') || Date.now() - touchAt < 800) return; toggleSolo(); };
+    const cell = {idx: i, cam: lc.cam, box, video, tag, msg, dl, ptz, ptzPad, ptzZoom, ptzMove: null, ptzBusy: 0, ptzQ: null, hls: null, key: '', rec: null, loadedEnd: 0, retryAt: 0, z: 1, fails: [], subBadUntil: 0};
     // Wheel zooms the picture around the pointer; dragging moves it while zoomed.
     let z = 1, px = 0, py = 0, drag = null;
     const place = () => {
@@ -499,7 +525,7 @@ function buildGrid() {
       drag = null;
     };
     box.onpointerdown = e => {
-      if (editing || !cell.cam || e.button !== 0 || e.target.closest('.tools,.edit')) return;
+      if (editing || !cell.cam || e.button !== 0 || e.target.closest('.tools,.edit,.ptz')) return;
       pts.set(e.pointerId, {x: e.clientX, y: e.clientY});
       box.setPointerCapture(e.pointerId);
       if (pts.size === 2) startPinch();
@@ -542,6 +568,30 @@ $('rowsDn').onclick = resize('rows', -1); $('rowsUp').onclick = resize('rows', 1
 $('fitBtn').onclick = () => { layout.fit = layout.fit === 'cover' ? 'contain' : 'cover'; saveLayout(); buildGrid(); };
 $('hqBtn').onclick = () => { layout.hq = !layout.hq; saveLayout(); buildGrid(); };
 $('autoBtn').onclick = () => { layout.auto = true; saveLayout(); buildGrid(); };
+
+/* ---------- moving a camera (PTZ) ---------- */
+// While a button is held the move is sent again and again: the server stops
+// the camera when it hears nothing for 2 s (a dropped connection). Commands
+// go out one after another, so the stop never overtakes a move.
+const PTZ_SPEED = 0.6;
+function ptzSend(c, vec) {
+  const cam = c.cam;
+  c.ptzBusy++;
+  c.ptzQ = (c.ptzQ || Promise.resolve()).then(() => api('cameras/' + encodeURIComponent(cam) + '/ptz', 'POST', vec)).catch(e => {
+    if (Date.now() - (c.ptzErrAt || 0) > 5000) { c.ptzErrAt = Date.now(); toast('화면 이동 실패: ' + e.message); }
+  }).finally(() => c.ptzBusy--);
+}
+function ptzStart(c, btn, vec) {
+  ptzStop(c);
+  c.ptzMove = {btn, timer: setInterval(() => { if (!c.ptzBusy) ptzSend(c, vec); }, 700)};
+  btn.classList.add('on'); c.ptz.classList.add('held');
+  ptzSend(c, vec);
+}
+function ptzStop(c) {
+  if (!c.ptzMove) return;
+  clearInterval(c.ptzMove.timer); c.ptzMove.btn.classList.remove('on'); c.ptz.classList.remove('held'); c.ptzMove = null;
+  ptzSend(c, {});
+}
 
 /* ---------- players ---------- */
 function unload(c) {
@@ -716,9 +766,15 @@ function markMotion(c, now) {
 function syncCell(c, now, rate) {
   const cam = camById(c.cam), v = c.video;
   c.tag.classList.toggle('hide', !cam);
-  if (!cam) { if (c.key) unload(c); c.msg.textContent = editing ? '' : '비어 있는 칸'; c.dl.classList.add('hide'); return; }
+  if (!cam) { c.ptz.classList.add('hide'); c.ptz.dataset.s = ''; ptzStop(c); if (c.key) unload(c); c.msg.textContent = editing ? '' : '비어 있는 칸'; c.dl.classList.add('hide'); return; }
   if (hiddenCell(c)) { if (c.key) unload(c); c.msg.textContent = ''; return; } // another camera is shown alone: download nothing
   c.tag.className = 'tag ' + cam.state;
+  const p = mode === 'live' && !editing && cam.ptz ? cam.ptz : null, ps = p ? (p.pan ? 'p' : '') + (p.zoom ? 'z' : '') : '';
+  if (c.ptz.dataset.s !== ps) {
+    c.ptz.dataset.s = ps; c.ptz.classList.toggle('hide', !ps);
+    c.ptzPad.classList.toggle('hide', !p || !p.pan); c.ptzZoom.classList.toggle('hide', !p || !p.zoom);
+    if (!ps) ptzStop(c);
+  }
   if (!c.tag.firstChild || c.tag.dataset.n !== cam.name) { c.tag.dataset.n = cam.name; const m = cam.name.match(/^(.*?\S)(\s*\([^)]*\))$/); // a narrow cell leaves out the address in brackets
     c.tag.title = cam.name; c.tag.replaceChildren(el('span', {className: 'dot'}), ...(m ? [m[1], el('span', {className: 'addr', textContent: m[2]})] : [cam.name]));
   }
@@ -775,7 +831,7 @@ setInterval(tick, 250);
 // open anew, live ones at the newest moment instead of catching up on what
 // was missed.
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) cells.forEach(unload);
+  if (document.hidden) cells.forEach(c => { ptzStop(c); unload(c); });
   else if (!$('app').classList.contains('hide')) refreshStatus(); // the 5 s poll paused while hidden
 });
 
@@ -1148,6 +1204,7 @@ let cams = [], devices = null, limitBy = 'days', usage = null;
 const openCams = new Set(), newCams = new Set(); // camera objects being edited / not saved yet
 const TYPES = {usb: 'USB 카메라 (이 컴퓨터에 연결)', rtsp: 'IP 카메라 / 폰 앱 (RTSP 주소)', http: '폰 앱 / 웹캠 (HTTP·MJPEG 주소)'};
 const CAMTYPE = {usb: 'USB', rtsp: 'IP 카메라', http: 'HTTP'};
+const PTZ_MODES = [['', '자동 감지 (기본)'], ['on', '항상 버튼 표시'], ['off', '버튼 표시 안 함']];
 const MOTION = [['', '보통 (기본)'], ['high', '민감하게 (작은 움직임도)'], ['low', '둔하게 (큰 움직임만)'], ['off', '끄기']];
 const round1 = v => Math.floor(v * 10) / 10;
 // Recordings can never take more than what they use now plus the free space,
@@ -1250,7 +1307,10 @@ function renderCams() {
       checks.append(el('label', {className: 'fit'}, bind(el('input', {type: 'checkbox'}), cam, 'transcode', 'check'), ' H.264로 변환 (폰에서 재생이 안 될 때)'));
       // Motion detection: changing it restarts only the analyzer, not the recording.
       form.append(el('div', {className: 'row'}, field('움직임 감지 (타임라인에 표시)', bind(el('select', {},
-        ...MOTION.map(([v, t]) => el('option', {value: v, textContent: t}))), cam, 'motion'))));
+        ...MOTION.map(([v, t]) => el('option', {value: v, textContent: t}))), cam, 'motion')),
+        // Auto shows the buttons on cameras that report they can move (ONVIF).
+        field('화면 이동 (PTZ)', bind(el('select', {},
+          ...PTZ_MODES.map(([v, t]) => el('option', {value: v, textContent: t}))), cam, 'ptz'))));
     }
     // Deleting takes two presses instead of a browser confirm box, which some
     // browsers silently suppress.
