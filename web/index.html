@@ -608,9 +608,9 @@ function load(c, url, start) {
         unload(c); c.retryAt = now + 3000; return;
       }
       keepPicture(c);
-      const rec = start != null && c.rec;
+      const rec = start != null && c.rec, jumps = seekCount;
       h.once(Hls.Events.MEDIA_ATTACHED, () => { // the repair attaches the video anew: move it there only then
-        if (c.hls !== h) return;
+        if (c.hls !== h || seekCount !== jumps) return; // the viewer moved meanwhile: that wins
         v.currentTime = next;
         // A recording is not pulled back into the broken part until the
         // clock has passed it (the clock follows it only when no other
@@ -702,9 +702,10 @@ const findRec = (list, t) => list.find(r => t >= r.start && t < r.end) || list.f
 let mode = 'live', T = Date.now(), playing = true, lastTick = Date.now();
 const LIVE_EDGE = 15000; // closer to now than this is simply live
 function goLive() { mode = 'live'; playing = true; T = Date.now(); tlFree = false; }
+let seekCount = 0; // jumps by the viewer, so a repair under way does not undo one
 function seek(t) {
   if (t > Date.now() - LIVE_EDGE) return goLive();
-  mode = 'play'; T = t; tlFree = false;
+  mode = 'play'; T = t; tlFree = false; seekCount++;
   for (const c of cells) c.holdUntil = 0; // a jump lines every player up again
 }
 function tick() {
