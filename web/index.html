@@ -615,7 +615,7 @@ function load(c, url, start) {
         // A recording is not pulled back into the broken part until the
         // clock has passed it (the clock follows it only when no other
         // camera is playing).
-        if (rec && c.rec === rec) c.holdUntil = rec.start + next * 1000;
+        if (rec && c.rec && c.rec.file === rec.file) c.holdUntil = rec.start + next * 1000; // the list may have been refreshed meanwhile
         v.play().catch(() => {});
       });
       h.recoverMediaError();
