@@ -1,0 +1,256 @@
+package main
+
+import (
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakePTZCamera answers the ONVIF calls the PTZ code makes, like these
+// cameras do, and records the move commands it gets.
+type fakePTZCamera struct {
+	mu        sync.Mutex
+	nodes     string // what GetNodes lists
+	noPTZ     bool   // no PTZ service at all
+	noTimeout bool   // refuses ContinuousMove with a Timeout
+	password  string
+	calls     []string
+}
+
+const continuousPT = `<tt:ContinuousPanTiltVelocitySpace><tt:URI>x</tt:URI></tt:ContinuousPanTiltVelocitySpace>`
+
+func (f *fakePTZCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b, _ := io.ReadAll(r.Body)
+	body := string(b)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.password != "" && !strings.Contains(body, "<Username>admin</Username>") {
+		w.WriteHeader(401)
+		return
+	}
+	// The camera reports addresses on another host; only the port and path count.
+	_, port, _ := net.SplitHostPort(r.Host)
+	reply := func(s string) { w.Write([]byte(`<s:Envelope><s:Body>` + s + `</s:Body></s:Envelope>`)) }
+	switch {
+	case strings.Contains(body, "<GetCapabilities"):
+		caps := `<tt:Media><tt:XAddr>http://10.9.9.9:` + port + `/onvif/media_service</tt:XAddr></tt:Media>`
+		if !f.noPTZ {
+			caps += `<tt:PTZ><tt:XAddr>http://10.9.9.9:` + port + `/onvif/ptz_service</tt:XAddr></tt:PTZ>`
+		}
+		reply(`<tds:GetCapabilitiesResponse><tds:Capabilities>` + caps + `</tds:Capabilities></tds:GetCapabilitiesResponse>`)
+	case strings.Contains(body, "<GetProfiles") && r.URL.Path == "/onvif/media_service":
+		reply(`<trt:GetProfilesResponse><trt:Profiles fixed="true" token="Profile000"><tt:Name>Main</tt:Name>` +
+			`<tt:PTZConfiguration token="PTZ000"><tt:NodeToken>PTZ000</tt:NodeToken></tt:PTZConfiguration></trt:Profiles>` +
+			`<trt:Profiles token="Profile001"><tt:Name>Sub</tt:Name></trt:Profiles></trt:GetProfilesResponse>`)
+	case strings.Contains(body, "<GetNodes") && r.URL.Path == "/onvif/ptz_service":
+		reply(`<tptz:GetNodesResponse><tptz:PTZNode token="PTZ000"><tt:SupportedPTZSpaces>` + f.nodes + `</tt:SupportedPTZSpaces></tptz:PTZNode></tptz:GetNodesResponse>`)
+	case (strings.Contains(body, "<ContinuousMove") || strings.Contains(body, "<Stop")) && r.URL.Path == "/onvif/ptz_service":
+		if f.noTimeout && strings.Contains(body, "<Timeout>") {
+			w.WriteHeader(500)
+			w.Write([]byte(`<s:Envelope><s:Body><s:Fault><s:Reason><s:Text>Timeout not supported</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>`))
+			return
+		}
+		i := strings.Index(body, "<s:Body>")
+		f.calls = append(f.calls, strings.TrimSuffix(body[i+8:], "</s:Body></s:Envelope>"))
+		reply(`<tptz:ContinuousMoveResponse/>`)
+	default:
+		w.WriteHeader(400)
+	}
+}
+
+func (f *fakePTZCamera) took() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+// startFakePTZ serves f and points the PTZ code at it, returning the URL of
+// a camera on it.
+func startFakePTZ(t *testing.T, f *fakePTZCamera) string {
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	old := ptzPorts
+	ptzPorts = []string{"1", port} // the first one has nothing listening
+	t.Cleanup(func() { ptzPorts = old })
+	return "rtsp://admin:pw@127.0.0.1:554/cam/realmonitor?channel=1&subtype=0"
+}
+
+// ptzInfoWait waits for the background probe to answer.
+func ptzInfoWait(m *PTZManager, id string) (ptzInfo, bool) {
+	for i := 0; i < 100; i++ {
+		m.mu.Lock()
+		pc := m.cams[id]
+		done := pc != nil && !pc.busy && (pc.known || !pc.nextTry.IsZero())
+		m.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return m.Info(id)
+}
+
+func TestPTZDetect(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting, nodes string
+		noPTZ                bool
+		want                 ptzInfo
+		ok                   bool
+	}{
+		{"moves", "", continuousPT + `<tt:AbsolutePanTiltPositionSpace/><tt:RelativePanTiltTranslationSpace/>`, false, ptzInfo{Pan: true}, true},
+		{"moves and zooms", "", continuousPT + `<tt:RelativePanTiltTranslationSpace/><tt:ContinuousZoomVelocitySpace/>`, false, ptzInfo{Pan: true, Zoom: true}, true},
+		{"fixed camera with a PTZ stub", "", continuousPT, false, ptzInfo{}, false},
+		{"stub, but set to on", "on", continuousPT, false, ptzInfo{Pan: true}, true},
+		{"no PTZ service", "", "", true, ptzInfo{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url := startFakePTZ(t, &fakePTZCamera{nodes: tc.nodes, noPTZ: tc.noPTZ})
+			m := newPTZManager()
+			m.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url, PTZ: tc.setting}}})
+			if got, ok := ptzInfoWait(m, "c"); got != tc.want || ok != tc.ok {
+				t.Errorf("got %+v %v, want %+v %v", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+
+	// Off is not even asked; USB cameras neither.
+	m := newPTZManager()
+	m.Apply(Config{Cameras: []Camera{{ID: "a", Type: "rtsp", URL: "rtsp://x/", PTZ: "off"}, {ID: "b", Type: "usb", VideoDevice: "cam"}}})
+	if len(m.cams) != 0 {
+		t.Errorf("asked %d cameras", len(m.cams))
+	}
+}
+
+func TestPTZWrongPasswordRetriesLater(t *testing.T) {
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`, password: "x"}
+	url := strings.Replace(startFakePTZ(t, f), "admin:pw", "other:pw", 1)
+	m := newPTZManager()
+	m.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url}}})
+	if _, ok := ptzInfoWait(m, "c"); ok {
+		t.Fatal("offered with a wrong password")
+	}
+	m.mu.Lock()
+	next := m.cams["c"].nextTry
+	m.mu.Unlock()
+	if time.Until(next) < ptzRetry-time.Minute {
+		t.Errorf("next try in %v", time.Until(next))
+	}
+	// The right password (a changed camera address) is asked at once.
+	m.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: strings.Replace(url, "other:pw", "admin:pw", 1)}}})
+	if _, ok := ptzInfoWait(m, "c"); !ok {
+		t.Error("not offered after the address was fixed")
+	}
+}
+
+func TestPTZMove(t *testing.T) {
+	defer func(d time.Duration) { ptzHold = d }(ptzHold)
+	ptzHold = 300 * time.Millisecond
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`}
+	url := startFakePTZ(t, f)
+	m := newPTZManager()
+	m.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url}}})
+	ptzInfoWait(m, "c")
+
+	if err := m.Move("c", 0.5, -2, 1); err != nil { // zoom is ignored: this camera has none
+		t.Fatal(err)
+	}
+	if err := m.Move("c", 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	calls := f.took()
+	if len(calls) != 2 ||
+		!strings.Contains(calls[0], `<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>Profile000</ProfileToken>`) ||
+		!strings.Contains(calls[0], `<PanTilt xmlns="http://www.onvif.org/ver10/schema" x="0.500" y="-1.000"/>`) ||
+		strings.Contains(calls[0], "<Zoom") || !strings.Contains(calls[0], "<Timeout>PT0.3S</Timeout>") ||
+		!strings.Contains(calls[1], "<Stop ") || !strings.Contains(calls[1], "<ProfileToken>Profile000</ProfileToken>") {
+		t.Fatalf("calls %q", calls)
+	}
+
+	// A viewer that stops sending (its connection dropped) stops the camera.
+	m.Move("c", 0, 1, 0)
+	time.Sleep(3 * ptzHold)
+	if calls := f.took(); len(calls) != 4 || !strings.Contains(calls[3], "<Stop ") {
+		t.Errorf("after the viewer went quiet: %q", calls[2:])
+	}
+	// Sending again in time keeps it moving.
+	m.Move("c", 0, 1, 0)
+	time.Sleep(ptzHold * 2 / 3)
+	m.Move("c", 0, 1, 0)
+	time.Sleep(ptzHold * 2 / 3)
+	if calls := f.took(); len(calls) != 6 || strings.Contains(calls[5], "<Stop ") {
+		t.Errorf("kept moving: %q", calls[4:])
+	}
+	m.Move("c", 0, 0, 0)
+
+	if err := m.Move("other", 1, 0, 0); err != errNoPTZ {
+		t.Errorf("unknown camera: %v", err)
+	}
+}
+
+func TestPTZWithoutTimeout(t *testing.T) {
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`, noTimeout: true}
+	url := startFakePTZ(t, f)
+	m := newPTZManager()
+	m.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url}}})
+	ptzInfoWait(m, "c")
+	for i := 0; i < 2; i++ {
+		if err := m.Move("c", 1, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.Move("c", 0, 0, 0)
+	if calls := f.took(); len(calls) != 3 || strings.Contains(calls[0], "<Timeout>") || !m.cams["c"].target.noTimeout {
+		t.Errorf("calls %q", calls)
+	}
+}
+
+func TestHandlePTZ(t *testing.T) {
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`}
+	url := startFakePTZ(t, f)
+	a := &App{ptz: newPTZManager()}
+	a.ptz.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url}}})
+	ptzInfoWait(a.ptz, "c")
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/cameras/{id}/ptz", a.handlePTZ)
+	for _, tc := range []struct {
+		id, body string
+		code     int
+	}{
+		{"c", `{"x":-0.5}`, 200},
+		{"c", `{}`, 200},
+		{"nope", `{"x":1}`, 404},
+		{"c", `not json`, 400},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/v1/cameras/"+tc.id+"/ptz", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(rec, req)
+		if rec.Code != tc.code {
+			t.Errorf("%s %s: %d %s", tc.id, tc.body, rec.Code, rec.Body)
+		}
+	}
+	if calls := f.took(); len(calls) != 2 || !strings.Contains(calls[0], `x="-0.500" y="0.000"`) || !strings.Contains(calls[1], "<Stop ") {
+		t.Errorf("calls %q", calls)
+	}
+}
+
+// Changing only the PTZ setting must not restart the recording or the motion
+// analysis.
+func TestPTZSettingKeepsRecording(t *testing.T) {
+	c := Camera{ID: "c", Name: "c", Type: "rtsp", URL: "rtsp://x/", Enabled: true}
+	m := newManager()
+	defer m.StopAll()
+	m.Apply(Config{Cameras: []Camera{c}}, "ffmpeg-that-does-not-exist")
+	before := m.workers["c"]
+	c.PTZ = "off"
+	m.Apply(Config{Cameras: []Camera{c}}, "ffmpeg-that-does-not-exist")
+	if m.workers["c"] != before {
+		t.Error("recording restarted")
+	}
+}

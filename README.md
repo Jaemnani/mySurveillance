@@ -6,7 +6,7 @@
 - **상시 녹화**: 영상 + 소리를 끊김 없이 저장하고, 카메라가 끊기거나 멈추면 자동으로 다시 연결
 - **저장 기간·용량 관리**: 최대 저장 기간(기본 30일) 또는 최대 용량을 정하면 오래된 녹화부터 자동 삭제. 한쪽을 정하면 다른 쪽은 현재 카메라의 실제 사용량으로 계산해 보여줌
 - **자동 시작**: 컴퓨터가 켜질 때 함께 실행
-- **뷰어**: 웹 화면(폰 브라우저 포함)에서 실시간 보기(영상만 가득 채우는 전체 화면 포함, 단축키 F), 지난 녹화 재생, 다운로드. 모바일 앱이 쓸 HTTP API 포함
+- **뷰어**: 웹 화면(폰 브라우저 포함)에서 실시간 보기(영상만 가득 채우는 전체 화면 포함, 단축키 F, PTZ 카메라는 화면에서 방향·줌 조작), 지난 녹화 재생, 다운로드. 모바일 앱이 쓸 HTTP API 포함
 
 지원 상태: **Windows 동작 확인**. macOS·Linux는 같은 코드로 빌드되지만 자동 시작 설치(launchd/systemd)는 아직 없고 실기 검증 전입니다.
 
@@ -92,6 +92,7 @@ C:\ProgramData\mySurveillance\logs\               로그
 | GET | `/api/v1/recordings?camera=ID&from=RFC3339&to=RFC3339` | 녹화 구간 목록 |
 | GET | `/api/v1/timeline?camera=A&camera=B&from=RFC3339&to=RFC3339` | 여러 카메라의 녹화 구간과 움직임을 한 번에 (최대 31일) |
 | GET | `/api/v1/events?camera=ID&from=RFC3339&to=RFC3339` | 움직임 이벤트 목록 (최대 31일, 진행 중이면 `end` 없음) |
+| POST | `/api/v1/cameras/<카메라ID>/ptz` | `{"x", "y", "zoom"}` (각 -1~1, 오른쪽·위·확대가 +) 방향으로 2초 동안 카메라 이동. 누르고 있는 동안 다시 보내고, `{}`는 정지. 움직일 수 있는 카메라만 status의 `ptz`(`pan`, `zoom`)에 나옴 |
 | GET | `/rec/<카메라ID>/<파일>` | 녹화 재생 (Range 지원). `?download=1` 이면 다운로드 |
 | GET | `/live/<카메라ID>/index.m3u8` | 실시간 HLS 스트림 |
 | GET | `/live/<카메라ID>/sub/index.m3u8` | 저화질 실시간 HLS 스트림. 쓸 수 있을 때만 status의 `liveSubUrl`에 나옴 |

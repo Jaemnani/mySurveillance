@@ -37,6 +37,9 @@ type Camera struct {
 	// Motion is the motion detection sensitivity: low, medium (also when
 	// empty, so existing cameras get it) or high; off turns it off.
 	Motion string `json:"motion,omitempty"`
+	// PTZ is whether the viewer offers to move the camera: empty finds out
+	// by asking the camera (ONVIF), on and off override that.
+	PTZ string `json:"ptz,omitempty"`
 }
 
 type Token struct {
@@ -176,6 +179,9 @@ func validateSettings(c *Config) error {
 		}
 		if _, ok := sensitivities[cam.Motion]; !ok && cam.Motion != "" && cam.Motion != "off" {
 			return fmt.Errorf("%s: 움직임 감지 설정이 올바르지 않습니다", cam.Name)
+		}
+		if cam.PTZ != "" && cam.PTZ != "on" && cam.PTZ != "off" {
+			return fmt.Errorf("%s: 화면 이동(PTZ) 설정이 올바르지 않습니다", cam.Name)
 		}
 		switch cam.Type {
 		case "usb":

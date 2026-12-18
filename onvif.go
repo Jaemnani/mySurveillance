@@ -25,6 +25,11 @@ var (
 
 var onvifClient = &http.Client{Timeout: 6 * time.Second}
 
+var (
+	errUnreachable = errors.New("카메라에 연결할 수 없습니다")
+	errONVIFAuth   = errors.New("아이디 또는 비밀번호가 틀렸습니다")
+)
+
 // onvifStreamURI logs in to an ONVIF camera and asks it for the RTSP address
 // of its first (main) stream, so the user does not need to know the path.
 func onvifStreamURI(xaddr, user, pass string) (string, error) {
@@ -100,13 +105,13 @@ func onvifCall(endpoint, user, pass, body string) (string, error) {
 		`</UsernameToken></Security></s:Header><s:Body>` + body + `</s:Body></s:Envelope>`
 	resp, err := onvifClient.Post(endpoint, "application/soap+xml; charset=utf-8", strings.NewReader(env))
 	if err != nil {
-		return "", errors.New("카메라에 연결할 수 없습니다")
+		return "", errUnreachable
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != 200 {
 		if resp.StatusCode == 401 || strings.Contains(string(b), "NotAuthorized") {
-			return "", errors.New("아이디 또는 비밀번호가 틀렸습니다")
+			return "", errONVIFAuth
 		}
 		if m := faultRe.FindStringSubmatch(string(b)); m != nil {
 			return "", errors.New(strings.TrimSpace(m[1]))

@@ -1,0 +1,312 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"html"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Pan, tilt and zoom for network cameras that can move, over ONVIF.
+//
+// Which cameras can is found out by asking each one: many fixed cameras
+// (these Dahua/imou ones among them) still list a PTZ service with a
+// continuous pan/tilt space, so that alone proves nothing. A camera that
+// really moves also knows where it is pointing: it offers absolute or
+// relative pan/tilt positions. Zoom counts when a continuous zoom speed is
+// offered. The camera's "ptz" setting can force it either way.
+
+type ptzInfo struct {
+	Pan  bool `json:"pan"` // pan and tilt
+	Zoom bool `json:"zoom"`
+}
+
+// ptzTarget is how to move one camera.
+type ptzTarget struct {
+	endpoint, profile, user, pass string
+	info                          ptzInfo
+	noTimeout                     bool // the camera refused ContinuousMove with a Timeout
+}
+
+var (
+	ptzXAddrRe   = regexp.MustCompile(`(?s)<[\w:]*PTZ>.*?<[\w:]*XAddr>([^<]+)<`)
+	ptzProfileRe = regexp.MustCompile(`(?s)<[\w:]*Profiles[^>]*\stoken="([^"]+)"[^>]*>(.*?)</[\w:]*Profiles>`)
+	ptzPosRe     = regexp.MustCompile(`AbsolutePanTiltPositionSpace|RelativePanTiltTranslationSpace`)
+)
+
+// ptzPorts are where the ONVIF device service is looked for, in this order.
+var ptzPorts = []string{"80", "8899", "8000"}
+
+// ptzRetry is how long a camera that could not be asked waits for the next try.
+var ptzRetry = 10 * time.Minute
+
+// ptzHold is how long one move command lasts: a viewer holding a button
+// sends it again sooner. The camera is told so too, where it understands it.
+var ptzHold = 2 * time.Second
+
+// ptzProbe asks a camera whether and how it moves. A camera that answers
+// but cannot move gives a zero ptzInfo and no error.
+func ptzProbe(cam Camera) (ptzTarget, error) {
+	u, err := url.Parse(cam.URL)
+	if err != nil || u.Hostname() == "" {
+		return ptzTarget{}, errors.New("카메라 주소를 해석할 수 없습니다")
+	}
+	t := ptzTarget{user: u.User.Username()}
+	t.pass, _ = u.User.Password()
+	var caps string
+	var dev *url.URL
+	last := errUnreachable
+	for _, port := range ptzPorts {
+		d := &url.URL{Scheme: "http", Host: net.JoinHostPort(u.Hostname(), port), Path: "/onvif/device_service"}
+		body, err := onvifCall(d.String(), t.user, t.pass, `<GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl"><Category>All</Category></GetCapabilities>`)
+		if err == nil {
+			caps, dev = body, d
+			break
+		}
+		if err == errONVIFAuth {
+			return ptzTarget{}, err
+		}
+		if err != errUnreachable {
+			last = err // something answered there, but not ONVIF
+		}
+	}
+	if dev == nil {
+		return ptzTarget{}, last
+	}
+	m := ptzXAddrRe.FindStringSubmatch(caps)
+	if m == nil {
+		return t, nil // no PTZ service
+	}
+	t.endpoint = sameHost(m[1], dev)
+	media := dev.String()
+	if mm := mediaXAddrRe.FindStringSubmatch(caps); mm != nil {
+		media = sameHost(mm[1], dev)
+	}
+	profiles, err := onvifCall(media, t.user, t.pass, `<GetProfiles xmlns="http://www.onvif.org/ver10/media/wsdl"/>`)
+	if err != nil {
+		return ptzTarget{}, err
+	}
+	for _, p := range ptzProfileRe.FindAllStringSubmatch(profiles, -1) {
+		if strings.Contains(p[2], "PTZConfiguration") {
+			t.profile = html.UnescapeString(p[1])
+			break
+		}
+	}
+	if t.profile == "" {
+		return t, nil // no profile can move
+	}
+	nodes, err := onvifCall(t.endpoint, t.user, t.pass, `<GetNodes xmlns="http://www.onvif.org/ver20/ptz/wsdl"/>`)
+	if err != nil {
+		return ptzTarget{}, err
+	}
+	canPan := strings.Contains(nodes, "ContinuousPanTiltVelocitySpace")
+	t.info = ptzInfo{
+		Pan:  canPan && (cam.PTZ == "on" || ptzPosRe.MatchString(nodes)),
+		Zoom: strings.Contains(nodes, "ContinuousZoomVelocitySpace"),
+	}
+	return t, nil
+}
+
+// sameHost keeps the camera's address but takes the port and path of an
+// address the camera reported (it sometimes reports another host).
+func sameHost(xaddr string, dev *url.URL) string {
+	x, err := url.Parse(strings.TrimSpace(html.UnescapeString(xaddr)))
+	if err != nil || (x.Scheme != "http" && x.Scheme != "https") {
+		return dev.String()
+	}
+	if port := x.Port(); port != "" {
+		x.Host = net.JoinHostPort(dev.Hostname(), port)
+	} else {
+		x.Host = dev.Hostname()
+	}
+	return x.String()
+}
+
+// PTZManager finds out which cameras move and moves them.
+type PTZManager struct {
+	mu    sync.Mutex
+	cams  map[string]*ptzCam
+	probe func(Camera) (ptzTarget, error)
+}
+
+type ptzCam struct {
+	cam     Camera
+	target  ptzTarget
+	known   bool // probed with an answer
+	busy    bool // being probed now
+	nextTry time.Time
+	halt    *time.Timer // stops the camera if the viewer stops sending
+}
+
+func newPTZManager() *PTZManager {
+	return &PTZManager{cams: map[string]*ptzCam{}, probe: ptzProbe}
+}
+
+// Apply follows the camera list: network cameras are asked again when their
+// address or PTZ setting changes, and forgotten when removed or set to off.
+func (m *PTZManager) Apply(cfg Config) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	want := map[string]Camera{}
+	for _, c := range cfg.Cameras {
+		if c.Type == "rtsp" && c.URL != "" && c.PTZ != "off" {
+			want[c.ID] = c
+		}
+	}
+	for id, pc := range m.cams {
+		if c, ok := want[id]; !ok || c.URL != pc.cam.URL || c.PTZ != pc.cam.PTZ {
+			delete(m.cams, id)
+		}
+	}
+	for id, c := range want {
+		if _, ok := m.cams[id]; !ok {
+			m.cams[id] = &ptzCam{cam: c}
+			m.start(id)
+		}
+	}
+}
+
+// start probes a camera in the background; m.mu is held.
+func (m *PTZManager) start(id string) {
+	pc := m.cams[id]
+	if pc == nil || pc.busy || pc.known || time.Now().Before(pc.nextTry) {
+		return
+	}
+	pc.busy = true
+	go func() {
+		t, err := m.probe(pc.cam)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		pc.busy = false
+		if m.cams[id] != pc {
+			return // the camera changed meanwhile
+		}
+		if err != nil {
+			pc.nextTry = time.Now().Add(ptzRetry)
+			log.Printf("[%s] PTZ 확인 실패, %s 뒤 다시 확인합니다: %v", pc.cam.Name, ptzRetry, err)
+			return
+		}
+		pc.target, pc.known = t, true
+		if t.info.Pan || t.info.Zoom {
+			log.Printf("[%s] PTZ 카메라: 상하좌우 %v, 줌 %v", pc.cam.Name, t.info.Pan, t.info.Zoom)
+		}
+	}()
+}
+
+// Info reports how a camera moves, if it does; a camera that could not be
+// asked yet is asked again when due.
+func (m *PTZManager) Info(id string) (ptzInfo, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pc := m.cams[id]
+	if pc == nil {
+		return ptzInfo{}, false
+	}
+	if !pc.known {
+		m.start(id)
+		return ptzInfo{}, false
+	}
+	i := pc.target.info
+	return i, i.Pan || i.Zoom
+}
+
+var errNoPTZ = errors.New("이 카메라는 화면 이동을 지원하지 않습니다")
+
+// Move starts moving a camera at the given speeds (-1..1; x right, y up, z
+// in), for ptzHold unless sent again; all zero stops it.
+func (m *PTZManager) Move(id string, x, y, z float64) error {
+	err := m.move(id, x, y, z)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pc := m.cams[id]; pc != nil {
+		if pc.halt != nil {
+			pc.halt.Stop()
+			pc.halt = nil
+		}
+		if err == nil && (x != 0 || y != 0 || z != 0) {
+			pc.halt = time.AfterFunc(ptzHold, func() { m.move(id, 0, 0, 0) })
+		}
+	}
+	return err
+}
+
+func (m *PTZManager) move(id string, x, y, z float64) error {
+	m.mu.Lock()
+	pc := m.cams[id]
+	var t ptzTarget
+	if pc != nil && pc.known {
+		t = pc.target
+	}
+	m.mu.Unlock()
+	if !t.info.Pan && !t.info.Zoom {
+		return errNoPTZ
+	}
+	clamp := func(v float64) string {
+		v = max(-1, min(1, v))
+		return strconv.FormatFloat(v, 'f', 3, 64)
+	}
+	if !t.info.Pan {
+		x, y = 0, 0
+	}
+	if !t.info.Zoom {
+		z = 0
+	}
+	prof := `<ProfileToken>` + html.EscapeString(t.profile) + `</ProfileToken>`
+	if x == 0 && y == 0 && z == 0 {
+		_, err := onvifCall(t.endpoint, t.user, t.pass, `<Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">`+prof+
+			`<PanTilt>true</PanTilt><Zoom>true</Zoom></Stop>`)
+		return err
+	}
+	v := ""
+	if t.info.Pan {
+		v += fmt.Sprintf(`<PanTilt xmlns="http://www.onvif.org/ver10/schema" x="%s" y="%s"/>`, clamp(x), clamp(y))
+	}
+	if t.info.Zoom {
+		v += fmt.Sprintf(`<Zoom xmlns="http://www.onvif.org/ver10/schema" x="%s"/>`, clamp(z))
+	}
+	body := `<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">` + prof + `<Velocity>` + v + `</Velocity>`
+	if !t.noTimeout {
+		// The camera stops by itself if the next command never comes (the
+		// viewer's connection dropped while a button was held).
+		_, err := onvifCall(t.endpoint, t.user, t.pass, body+fmt.Sprintf(`<Timeout>PT%gS</Timeout></ContinuousMove>`, ptzHold.Seconds()))
+		if err == nil || err == errUnreachable {
+			return err
+		}
+		m.mu.Lock()
+		if m.cams[id] == pc {
+			pc.target.noTimeout = true
+		}
+		m.mu.Unlock()
+	}
+	_, err := onvifCall(t.endpoint, t.user, t.pass, body+`</ContinuousMove>`)
+	return err
+}
+
+// handlePTZ moves a camera: {"x": -1..1, "y": -1..1, "zoom": -1..1}, x to
+// the right, y up, zoom in; all zero (or {}) stops it.
+func (a *App) handlePTZ(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		X    float64 `json:"x"`
+		Y    float64 `json:"y"`
+		Zoom float64 `json:"zoom"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	switch err := a.ptz.Move(r.PathValue("id"), req.X, req.Y, req.Zoom); {
+	case err == errNoPTZ:
+		writeErr(w, 404, err.Error())
+	case err != nil:
+		writeErr(w, 502, err.Error())
+	default:
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	}
+}

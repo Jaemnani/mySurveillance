@@ -120,6 +120,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/recordings", a.auth(a.handleRecordings))
 	mux.HandleFunc("GET /api/v1/timeline", a.auth(a.handleTimeline))
 	mux.HandleFunc("GET /api/v1/events", a.auth(a.handleEvents))
+	mux.HandleFunc("POST /api/v1/cameras/{id}/ptz", a.auth(a.handlePTZ))
 	mux.HandleFunc("GET /api/v1/tunnel", a.auth(a.handleGetTunnel))
 	mux.HandleFunc("PUT /api/v1/tunnel", a.auth(a.handlePutTunnel))
 	mux.HandleFunc("GET /api/v1/tunnel/qr.png", a.auth(a.handleTunnelQR))
@@ -268,6 +269,8 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		// The low-resolution live view, while it works (see MotionManager.LiveSub).
 		LiveSubURL string `json:"liveSubUrl,omitempty"`
 		Source     string `json:"source"` // where the video comes from, without credentials
+		// How the camera can be moved, for cameras that can (see PTZManager).
+		PTZ *ptzInfo `json:"ptz,omitempty"`
 	}
 	cams := []camOut{}
 	for _, c := range cfg.Cameras {
@@ -276,6 +279,11 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if o.Source = c.VideoDevice; c.Type != "usb" {
 			if u, err := url.Parse(c.URL); err == nil {
 				o.Source = u.Host
+			}
+		}
+		if a.ptz != nil {
+			if p, ok := a.ptz.Info(c.ID); ok {
+				o.PTZ = &p
 			}
 		}
 		if a.motion != nil && a.motion.LiveSub(c.ID) {

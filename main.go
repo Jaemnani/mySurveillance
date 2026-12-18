@@ -28,6 +28,7 @@ type App struct {
 	ffmpeg  string
 	mgr     *Manager
 	motion  *MotionManager
+	ptz     *PTZManager
 	events  *EventStore
 	store   *Storage
 	vod     vodCache
@@ -69,6 +70,7 @@ func (a *App) Update(fn func(*Config) error) error {
 	a.mu.Unlock()
 	a.mgr.Apply(next.clone(), a.ffmpeg)
 	a.motion.Apply(next.clone(), a.ffmpeg)
+	a.ptz.Apply(next.clone())
 	a.tunnel.Apply(next.Tunnel, next.TunnelToken, next.TunnelHost)
 	return nil
 }
@@ -122,6 +124,7 @@ func runApp(ctx context.Context, dataDir string) error {
 	a := &App{dataDir: dataDir, cfgPath: filepath.Join(dataDir, "config.json"), mgr: newManager(), store: &Storage{}}
 	a.events = newEventStore()
 	a.motion = newMotionManager(a.motionEvent)
+	a.ptz = newPTZManager()
 	cfg, fresh, err := loadConfig(a.cfgPath, dataDir)
 	if err != nil {
 		return err
@@ -173,6 +176,7 @@ func runApp(ctx context.Context, dataDir string) error {
 	go a.store.loop(bg, a.Config)
 	a.mgr.Apply(cfg.clone(), a.ffmpeg)
 	a.motion.Apply(cfg.clone(), a.ffmpeg)
+	a.ptz.Apply(cfg.clone())
 
 	srv := &http.Server{Handler: a.routes(), ReadHeaderTimeout: 15 * time.Second}
 	errc := make(chan error, 1)
