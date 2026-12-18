@@ -601,7 +601,7 @@ func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensi
 							w.liveCodec.Store(liveCodec(liveDir))
 						}
 						w.liveAt.Store(time.Now().UnixNano())
-						liveSince, w.liveGap = time.Now(), 0
+						liveSince, w.liveGap, w.liveRetryAt = time.Now(), 0, time.Time{} // working again: a new failure starts afresh
 					} else if now := time.Now(); now.Sub(liveSince) > liveDead && now.Sub(time.Unix(0, lastPic.Load())) < liveDead &&
 						!now.Before(w.liveRetryAt) {
 						w.liveGap = min(max(2*w.liveGap, liveRetryMin), liveRetryMax)

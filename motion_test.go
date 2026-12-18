@@ -288,6 +288,18 @@ func TestMotionLiveRevive(t *testing.T) {
 	if w.liveGap != 2*time.Minute {
 		t.Errorf("second restart waits %v", w.liveGap)
 	}
+
+	// Once the live output works again, a later failure is not held back by
+	// the waits of the earlier ones.
+	clip := filepath.Join(dir, "clip.mp4")
+	if out, err := exec.Command(ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=10:d=5",
+		"-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p", clip).CombinedOutput(); err != nil {
+		t.Skipf("no H.264 encoder: %v %s", err, out)
+	}
+	w.runOnce(context.Background(), motionSource{name: "test", input: []string{"-re", "-i", clip}, liveDir: "live-sub/c"}, sensitivities["medium"])
+	if w.liveGap != 0 || !w.liveRetryAt.IsZero() {
+		t.Errorf("after the live output worked: wait %v, next restart at %v", w.liveGap, w.liveRetryAt)
+	}
 }
 
 // The camera's clock overlay changes every second in the same spot, and its
