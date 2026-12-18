@@ -117,6 +117,7 @@ h3{margin:0 0 8px;font-size:16px}
 #bPlay{display:inline-flex;align-items:center;justify-content:center;width:46px;height:46px;margin:0 6px;padding:0;border-radius:50%;background:var(--text);border-color:var(--text);color:#0c0e12}
 #bPlay:hover:not(:disabled){background:#fff;border-color:#fff}
 #rate{appearance:none;-webkit-appearance:none;width:auto;height:32px;padding:0 12px;border-radius:999px;background:var(--raise);font-size:12.5px;font-variant-numeric:tabular-nums;text-align:center;cursor:pointer}
+#rate:disabled{opacity:.4;cursor:default}
 .pick{position:relative;display:inline-flex}
 #cal{position:absolute;right:0;bottom:calc(100% + 12px);width:292px;padding:14px 14px 12px;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 16px 48px #000b;z-index:20}
 #cal .head{display:flex;align-items:center;margin-bottom:6px}
@@ -253,13 +254,13 @@ body{position:fixed;inset:0}
         <button class="ib evb" id="bEvPrev" title="이전 움직임 (Shift+←)" aria-label="이전 움직임"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 6l-6 6 6 6"/><circle cx="16" cy="12" r="3.2" fill="var(--ev)" stroke="none"/></svg></button>
         <button class="ib txt" id="bM60" title="1분 전"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 6l-6 6 6 6M19 6l-6 6 6 6"/></svg>1분</button>
         <button class="ib" id="bM10" title="10초 전 (←)" aria-label="10초 전"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5a7.5 7.5 0 1 1-6.9 4.6"/><path d="M4.6 4.6v5h5"/><text x="12" y="15.6" font-size="7.5" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">10</text></svg></button>
-        <button id="bPlay" class="hide" title="재생/일시정지 (스페이스)" aria-label="재생/일시정지"></button>
+        <button id="bPlay" title="재생/일시정지 (스페이스)" aria-label="재생/일시정지"></button>
         <button class="ib" id="bP10" title="10초 뒤 (→)" aria-label="10초 뒤"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5a7.5 7.5 0 1 0 6.9 4.6"/><path d="M19.4 4.6v5h-5"/><text x="12" y="15.6" font-size="7.5" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">10</text></svg></button>
         <button class="ib txt" id="bP60" title="1분 뒤">1분<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 6l6 6-6 6M5 6l6 6-6 6"/></svg></button>
         <button class="ib evb" id="bEvNext" title="다음 움직임 (Shift+→)" aria-label="다음 움직임"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="12" r="3.2" fill="var(--ev)" stroke="none"/><path d="M14 6l6 6-6 6"/></svg></button>
       </div>
       <div class="grp right">
-        <select id="rate" class="hide" aria-label="재생 속도" title="재생 속도"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+        <select id="rate" aria-label="재생 속도" title="재생 속도"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
         <span class="pick"><button class="ib" id="whenBtn" title="날짜·시각을 골라 이동" aria-label="날짜·시각을 골라 이동" aria-haspopup="dialog"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5.5" width="16" height="14.5" rx="2.5"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/></svg></button>
           <div id="cal" class="hide" role="dialog" aria-label="날짜와 시각 선택">
             <div class="head"><button class="ib" id="calPrev" aria-label="이전 달"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 6l-6 6 6 6"/></svg></button><b id="calTitle"></b><button class="ib" id="calNext" aria-label="다음 달"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 6l6 6-6 6"/></svg></button></div>
@@ -924,8 +925,7 @@ function drawClock(now) {
   $('liveBtn').classList.toggle('on', mode === 'live');
   const bp = $('bPlay');
   if (bp.dataset.playing !== String(playing)) { bp.dataset.playing = playing; bp.innerHTML = playing ? PAUSE_ICON : PLAY_ICON; }
-  // Live has nothing to pause or speed up: those controls show for recordings only.
-  $('rate').classList.toggle('hide', mode === 'live'); bp.classList.toggle('hide', mode === 'live');
+  $('rate').disabled = mode === 'live';
   $('zLabel').textContent = spanLabel(tlSpan);
   if (!tlFree && !dragging && (T < tlStart || T > tlStart + tlSpan)) // keep the clock in view
     tlStart = tlSpan === DAY && tlStart === dayStart(tlStart) ? dayStart(T) // an untouched day view turns the page
@@ -1114,7 +1114,9 @@ async function gotoEvent(dir) {
 }
 $('bEvPrev').onclick = () => gotoEvent(-1); $('bEvNext').onclick = () => gotoEvent(1);
 $('bM60').onclick = jump(-60000); $('bM10').onclick = jump(-10000); $('bP10').onclick = jump(10000); $('bP60').onclick = jump(60000);
-$('bPlay').onclick = () => { if (mode !== 'live') playing = !playing; };
+$('bPlay').onclick = () => {
+  if (mode === 'live') { seek(Date.now() - LIVE_EDGE - 5000); playing = false; } else playing = !playing;
+};
 $('liveBtn').onclick = goLive;
 // Date-time popover: pick a day and a time, then jump there.
 const cal = {y: 0, m: 0, sel: 0};
@@ -1199,7 +1201,7 @@ addEventListener('keydown', e => {
   if ($('setDlg').open || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) || $('app').classList.contains('hide')) return;
   if (e.code === 'KeyF' && !e.ctrlKey && !e.metaKey && !e.altKey) { setFull(!full); return; }
   if (full) { if (e.key === 'Escape') setFull(false); return; } // live only: no seeking
-  if (e.key === ' ') { e.preventDefault(); if (mode !== 'live') $('bPlay').click(); }
+  if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); }
   else if (e.key === 'ArrowLeft') e.shiftKey ? gotoEvent(-1) : seek(T - 10000);
   else if (e.key === 'ArrowRight') e.shiftKey ? gotoEvent(1) : seek(T + 10000);
 });
