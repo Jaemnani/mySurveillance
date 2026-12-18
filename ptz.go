@@ -34,12 +34,18 @@ type ptzTarget struct {
 	endpoint, profile, user, pass string
 	info                          ptzInfo
 	noTimeout                     bool // the camera refused ContinuousMove with a Timeout
+	// What the camera said about itself, to recognize a moving model whose
+	// firmware leaves out the positions (see PTZManager.infoOf).
+	model         string
+	continuousPan bool // offers a continuous pan/tilt speed
+	positions     bool // offers absolute or relative pan/tilt positions
 }
 
 var (
 	ptzXAddrRe   = regexp.MustCompile(`(?s)<[\w:]*PTZ>.*?<[\w:]*XAddr>([^<]+)<`)
 	ptzProfileRe = regexp.MustCompile(`(?s)<[\w:]*Profiles[^>]*\stoken="([^"]+)"[^>]*>(.*?)</[\w:]*Profiles>`)
 	ptzPosRe     = regexp.MustCompile(`AbsolutePanTiltPositionSpace|RelativePanTiltTranslationSpace`)
+	ptzModelRe   = regexp.MustCompile(`<[\w:]*Model>([^<]*)<`)
 	capsRe       = regexp.MustCompile(`<[\w:]*GetCapabilitiesResponse[\s>]`)
 )
 
@@ -111,10 +117,16 @@ func ptzProbe(cam Camera) (ptzTarget, error) {
 	if err != nil {
 		return ptzTarget{}, err
 	}
-	canPan := strings.Contains(nodes, "ContinuousPanTiltVelocitySpace")
+	t.continuousPan = strings.Contains(nodes, "ContinuousPanTiltVelocitySpace")
+	t.positions = ptzPosRe.MatchString(nodes)
 	t.info = ptzInfo{
-		Pan:  canPan && (cam.PTZ == "on" || ptzPosRe.MatchString(nodes)),
+		Pan:  t.continuousPan && (cam.PTZ == "on" || t.positions),
 		Zoom: strings.Contains(nodes, "ContinuousZoomVelocitySpace"),
+	}
+	if info, err := onvifCall(dev.String(), t.user, t.pass, `<GetDeviceInformation xmlns="http://www.onvif.org/ver10/device/wsdl"/>`); err == nil {
+		if m := ptzModelRe.FindStringSubmatch(info); m != nil {
+			t.model = strings.TrimSpace(html.UnescapeString(m[1]))
+		}
 	}
 	return t, nil
 }
@@ -144,15 +156,16 @@ type PTZManager struct {
 }
 
 type ptzCam struct {
-	cam     Camera
-	target  ptzTarget
-	known   bool // probed with an answer
-	busy    bool // being probed now
-	nextTry time.Time
-	halt    *time.Timer // stops the camera if no newer command comes (see Move)
-	gen     int         // counts commands, so a stop armed for an older one stands down
-	cmdMu   sync.Mutex  // one command at a time, so they reach the camera in the order counted
-	moved   bool        // a move was sent and no stop got through since
+	cam       Camera
+	target    ptzTarget
+	known     bool // probed with an answer
+	busy      bool // being probed now
+	nextTry   time.Time
+	halt      *time.Timer // stops the camera if no newer command comes (see Move)
+	gen       int         // counts commands, so a stop armed for an older one stands down
+	cmdMu     sync.Mutex  // one command at a time, so they reach the camera in the order counted
+	moved     bool        // a move was sent and no stop got through since
+	sameModel bool        // counts as moving from another camera of its model (logged once)
 }
 
 func newPTZManager() *PTZManager {
@@ -230,8 +243,30 @@ func (m *PTZManager) Info(id string) (ptzInfo, bool) {
 		m.start(id)
 		return ptzInfo{}, false
 	}
-	i := pc.target.info
+	i := m.infoOf(pc)
 	return i, i.Pan || i.Zoom
+}
+
+// infoOf is how a camera moves. Older firmware of a moving model can leave
+// out the positions and then looks just like a fixed camera; such a camera
+// counts as moving when another camera of the same model showed positions.
+// m.mu is held.
+func (m *PTZManager) infoOf(pc *ptzCam) ptzInfo {
+	i, t := pc.target.info, pc.target
+	if i.Pan || !t.continuousPan || t.model == "" || pc.cam.PTZ != "" {
+		return i
+	}
+	for _, o := range m.cams {
+		if o != pc && o.known && o.target.positions && o.target.model == t.model {
+			i.Pan = true
+			if !pc.sameModel {
+				pc.sameModel = true
+				log.Printf("[%s] PTZ 카메라로 봅니다: 같은 모델(%s)의 %s이(가) 화면 이동을 지원합니다", pc.cam.Name, t.model, o.cam.Name)
+			}
+			break
+		}
+	}
+	return i
 }
 
 var errNoPTZ = errors.New("이 카메라는 화면 이동을 지원하지 않습니다")
@@ -249,7 +284,7 @@ var ptzStopTries, ptzStopGap = 3, time.Second
 func (m *PTZManager) Move(id string, x, y, z float64) error {
 	m.mu.Lock()
 	pc := m.cams[id]
-	ok := pc != nil && pc.known && (pc.target.info.Pan || pc.target.info.Zoom)
+	ok := pc != nil && pc.known && (m.infoOf(pc).Pan || pc.target.info.Zoom)
 	m.mu.Unlock()
 	if !ok {
 		return errNoPTZ
@@ -269,6 +304,7 @@ func (m *PTZManager) Move(id string, x, y, z float64) error {
 		return errNoPTZ
 	}
 	t := pc.target
+	t.info = m.infoOf(pc)
 	pc.gen++
 	gen := pc.gen
 	if pc.halt != nil {

@@ -52,6 +52,8 @@ func (f *fakePTZCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			caps += `<tt:PTZ><tt:XAddr>http://10.9.9.9:` + port + `/onvif/ptz_service</tt:XAddr></tt:PTZ>`
 		}
 		reply(`<tds:GetCapabilitiesResponse><tds:Capabilities>` + caps + `</tds:Capabilities></tds:GetCapabilitiesResponse>`)
+	case strings.Contains(body, "<GetDeviceInformation"):
+		reply(`<tds:GetDeviceInformationResponse><tds:Manufacturer>LC</tds:Manufacturer><tds:Model>IPC-TEST-1</tds:Model></tds:GetDeviceInformationResponse>`)
 	case strings.Contains(body, "<GetProfiles") && r.URL.Path == "/onvif/media_service":
 		reply(`<trt:GetProfilesResponse><trt:Profiles fixed="true" token="Profile000"><tt:Name>Main</tt:Name>` +
 			`<tt:PTZConfiguration token="PTZ000"><tt:NodeToken>PTZ000</tt:NodeToken></tt:PTZConfiguration></trt:Profiles>` +
@@ -456,5 +458,44 @@ func TestPTZStopAllRetiring(t *testing.T) {
 	m.StopAll()
 	if calls := f.took(); len(calls) != 2 || !strings.Contains(calls[1], "<Stop ") {
 		t.Errorf("calls %q", calls)
+	}
+}
+
+// Older firmware of a moving model leaves out the positions and looks like
+// a fixed camera; it counts as moving when a camera of the same model with
+// newer firmware shows them. A fixed model, or that firmware alone, does not.
+func TestPTZSameModel(t *testing.T) {
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`}
+	if tg, err := ptzProbe(Camera{URL: startFakePTZ(t, f)}); err != nil || tg.model != "IPC-TEST-1" || !tg.continuousPan || !tg.positions {
+		t.Fatalf("probe: %+v %v", tg, err)
+	}
+
+	probe := func(c Camera) (ptzTarget, error) {
+		switch c.ID {
+		case "new":
+			return ptzTarget{model: "GS7E", continuousPan: true, positions: true, info: ptzInfo{Pan: true}}, nil
+		case "old":
+			return ptzTarget{model: "GS7E", continuousPan: true}, nil
+		}
+		return ptzTarget{model: "F22", continuousPan: true}, nil
+	}
+	cams := []Camera{{ID: "old", Type: "rtsp", URL: "rtsp://a/"}, {ID: "new", Type: "rtsp", URL: "rtsp://b/"}, {ID: "fixed", Type: "rtsp", URL: "rtsp://c/"}}
+	m := newPTZManager()
+	m.probe = probe
+	m.Apply(Config{Cameras: cams})
+	for _, id := range []string{"old", "new", "fixed"} {
+		ptzInfoWait(m, id)
+	}
+	for id, want := range map[string]bool{"old": true, "new": true, "fixed": false} {
+		if got, ok := m.Info(id); ok != want || got.Pan != want {
+			t.Errorf("%s: %+v %v", id, got, ok)
+		}
+	}
+
+	m = newPTZManager()
+	m.probe = probe
+	m.Apply(Config{Cameras: cams[:1]})
+	if _, ok := ptzInfoWait(m, "old"); ok {
+		t.Error("the old firmware alone counts as moving")
 	}
 }
