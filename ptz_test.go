@@ -19,6 +19,8 @@ type fakePTZCamera struct {
 	noPTZ     bool   // no PTZ service at all
 	noTimeout bool   // refuses ContinuousMove with a Timeout
 	password  string
+	failMoves bool // answers moves with an error
+	failStops int  // answers this many stops with an error
 	calls     []string
 }
 
@@ -50,7 +52,11 @@ func (f *fakePTZCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.Contains(body, "<GetNodes") && r.URL.Path == "/onvif/ptz_service":
 		reply(`<tptz:GetNodesResponse><tptz:PTZNode token="PTZ000"><tt:SupportedPTZSpaces>` + f.nodes + `</tt:SupportedPTZSpaces></tptz:PTZNode></tptz:GetNodesResponse>`)
 	case (strings.Contains(body, "<ContinuousMove") || strings.Contains(body, "<Stop")) && r.URL.Path == "/onvif/ptz_service":
-		if f.noTimeout && strings.Contains(body, "<Timeout>") {
+		isStop := strings.Contains(body, "<Stop")
+		if (f.noTimeout && strings.Contains(body, "<Timeout>")) || (!isStop && f.failMoves) || (isStop && f.failStops > 0) {
+			if isStop {
+				f.failStops--
+			}
 			w.WriteHeader(500)
 			w.Write([]byte(`<s:Envelope><s:Body><s:Fault><s:Reason><s:Text>Timeout not supported</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>`))
 			return
@@ -252,5 +258,85 @@ func TestPTZSettingKeepsRecording(t *testing.T) {
 	m.Apply(Config{Cameras: []Camera{c}}, "ffmpeg-that-does-not-exist")
 	if m.workers["c"] != before {
 		t.Error("recording restarted")
+	}
+}
+
+// The stop armed by a move still comes when a later command fails, when the
+// camera is removed meanwhile (to the camera that moved), and again when it
+// fails itself.
+func TestPTZStopsInAnyCase(t *testing.T) {
+	defer func(h, g time.Duration) { ptzHold, ptzStopGap = h, g }(ptzHold, ptzStopGap)
+	ptzHold, ptzStopGap = 300*time.Millisecond, 100*time.Millisecond
+	stops := func(f *fakePTZCamera) int {
+		n := 0
+		for _, c := range f.took() {
+			if strings.Contains(c, "<Stop ") {
+				n++
+			}
+		}
+		return n
+	}
+	setup := func(f *fakePTZCamera) (*PTZManager, Config) {
+		url := startFakePTZ(t, f)
+		m := newPTZManager()
+		cfg := Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url}}}
+		m.Apply(cfg)
+		ptzInfoWait(m, "c")
+		return m, cfg
+	}
+
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`, noTimeout: true}
+	m, _ := setup(f)
+	m.Move("c", 1, 0, 0)
+	f.mu.Lock()
+	f.failMoves = true
+	f.mu.Unlock()
+	if err := m.Move("c", 1, 0, 0); err == nil {
+		t.Fatal("the renewal did not fail")
+	}
+	time.Sleep(2 * ptzHold)
+	if n := stops(f); n != 1 {
+		t.Errorf("after a failed renewal: %d stops", n)
+	}
+
+	f = &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`, noTimeout: true}
+	m, _ = setup(f)
+	m.Move("c", 0, 1, 0)
+	m.Apply(Config{}) // removed while moving
+	time.Sleep(ptzHold / 2)
+	if n := stops(f); n != 1 {
+		t.Errorf("after removal: %d stops", n)
+	}
+	time.Sleep(ptzHold)
+	if n := stops(f); n != 1 {
+		t.Errorf("after removal, later: %d stops", n)
+	}
+
+	f = &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`, failStops: 2}
+	m, _ = setup(f)
+	m.Move("c", 0, 1, 0)
+	if err := m.Move("c", 0, 0, 0); err == nil {
+		t.Fatal("the stop did not fail")
+	}
+	time.Sleep(5 * ptzStopGap)
+	if n := stops(f); n != 1 {
+		t.Errorf("a failing stop: %d stops got through", n)
+	}
+	// A new move in between replaces the retries.
+	f.mu.Lock()
+	f.failStops = 5
+	f.mu.Unlock()
+	m.Move("c", 0, 0, 0)
+	m.Move("c", 1, 0, 0)
+	time.Sleep(ptzStopGap * 3 / 2)
+	if n := stops(f); n != 1 {
+		t.Errorf("a stop retry overrode a newer move: %d stops", n)
+	}
+	f.mu.Lock()
+	f.failStops = 0
+	f.mu.Unlock()
+	time.Sleep(2 * ptzHold)
+	if n := stops(f); n != 2 {
+		t.Errorf("the newer move was not stopped: %d stops", n)
 	}
 }

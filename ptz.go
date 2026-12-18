@@ -143,7 +143,8 @@ type ptzCam struct {
 	known   bool // probed with an answer
 	busy    bool // being probed now
 	nextTry time.Time
-	halt    *time.Timer // stops the camera if the viewer stops sending
+	halt    *time.Timer // stops the camera if no newer command comes (see Move)
+	gen     int         // counts commands, so a stop armed for an older one stands down
 }
 
 func newPTZManager() *PTZManager {
@@ -163,6 +164,10 @@ func (m *PTZManager) Apply(cfg Config) {
 	}
 	for id, pc := range m.cams {
 		if c, ok := want[id]; !ok || c.URL != pc.cam.URL || c.PTZ != pc.cam.PTZ {
+			if pc.halt != nil { // it may be moving: stop it now, at its old address
+				pc.halt.Stop()
+				pc.halt = m.haltAfter(pc, pc.gen, pc.target, 0, ptzStopTries)
+			}
 			delete(m.cams, id)
 		}
 	}
@@ -220,35 +225,76 @@ func (m *PTZManager) Info(id string) (ptzInfo, bool) {
 
 var errNoPTZ = errors.New("이 카메라는 화면 이동을 지원하지 않습니다")
 
+// A stop that failed is sent again, this many times in all, this far apart.
+var ptzStopTries, ptzStopGap = 3, time.Second
+
 // Move starts moving a camera at the given speeds (-1..1; x right, y up, z
 // in), for ptzHold unless sent again; all zero stops it.
+//
+// Each move arms a stop of its own, for the camera it went to, ptzHold
+// later; a newer command takes its place. So the camera stops when the viewer
+// goes quiet, when a later command fails, and when the camera is removed or
+// changed meanwhile. A stop that fails is sent again a few times.
 func (m *PTZManager) Move(id string, x, y, z float64) error {
-	err := m.move(id, x, y, z)
+	m.mu.Lock()
+	pc := m.cams[id]
+	if pc == nil || !pc.known || !(pc.target.info.Pan || pc.target.info.Zoom) {
+		m.mu.Unlock()
+		return errNoPTZ
+	}
+	t := pc.target
+	pc.gen++
+	gen := pc.gen
+	if pc.halt != nil {
+		pc.halt.Stop()
+		pc.halt = nil
+	}
+	m.mu.Unlock()
+
+	refused, err := t.command(x, y, z)
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if pc := m.cams[id]; pc != nil {
-		if pc.halt != nil {
-			pc.halt.Stop()
-			pc.halt = nil
-		}
-		if err == nil && (x != 0 || y != 0 || z != 0) {
-			pc.halt = time.AfterFunc(ptzHold, func() { m.move(id, 0, 0, 0) })
-		}
+	if refused {
+		pc.target.noTimeout = true
+	}
+	if pc.gen != gen {
+		return err // a newer command took over
+	}
+	if x != 0 || y != 0 || z != 0 {
+		pc.halt = m.haltAfter(pc, gen, t, ptzHold, ptzStopTries) // even if it failed: it may have arrived
+	} else if err != nil {
+		pc.halt = m.haltAfter(pc, gen, t, ptzStopGap, ptzStopTries-1)
 	}
 	return err
 }
 
-func (m *PTZManager) move(id string, x, y, z float64) error {
-	m.mu.Lock()
-	pc := m.cams[id]
-	var t ptzTarget
-	if pc != nil && pc.known {
-		t = pc.target
-	}
-	m.mu.Unlock()
-	if !t.info.Pan && !t.info.Zoom {
-		return errNoPTZ
-	}
+// haltAfter stops camera t after d, unless a newer command for pc came by
+// then, trying up to tries times; m.mu is held.
+func (m *PTZManager) haltAfter(pc *ptzCam, gen int, t ptzTarget, d time.Duration, tries int) *time.Timer {
+	return time.AfterFunc(d, func() {
+		m.mu.Lock()
+		current := pc.gen == gen
+		m.mu.Unlock()
+		if !current {
+			return
+		}
+		_, err := t.command(0, 0, 0)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if pc.gen != gen {
+			return
+		}
+		if pc.halt = nil; err != nil && tries > 1 {
+			pc.halt = m.haltAfter(pc, gen, t, ptzStopGap, tries-1)
+		}
+	})
+}
+
+// command sends one move (or, all zero, a stop) to the camera. refused
+// reports that it does not take a Timeout with a move, so later ones leave
+// it out.
+func (t ptzTarget) command(x, y, z float64) (refused bool, err error) {
 	clamp := func(v float64) string {
 		v = max(-1, min(1, v))
 		return strconv.FormatFloat(v, 'f', 3, 64)
@@ -263,7 +309,7 @@ func (m *PTZManager) move(id string, x, y, z float64) error {
 	if x == 0 && y == 0 && z == 0 {
 		_, err := onvifCall(t.endpoint, t.user, t.pass, `<Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">`+prof+
 			`<PanTilt>true</PanTilt><Zoom>true</Zoom></Stop>`)
-		return err
+		return false, err
 	}
 	v := ""
 	if t.info.Pan {
@@ -274,20 +320,16 @@ func (m *PTZManager) move(id string, x, y, z float64) error {
 	}
 	body := `<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">` + prof + `<Velocity>` + v + `</Velocity>`
 	if !t.noTimeout {
-		// The camera stops by itself if the next command never comes (the
-		// viewer's connection dropped while a button was held).
+		// The camera stops by itself if the next command never comes, even
+		// when this server is gone too.
 		_, err := onvifCall(t.endpoint, t.user, t.pass, body+fmt.Sprintf(`<Timeout>PT%gS</Timeout></ContinuousMove>`, ptzHold.Seconds()))
 		if err == nil || err == errUnreachable {
-			return err
+			return false, err
 		}
-		m.mu.Lock()
-		if m.cams[id] == pc {
-			pc.target.noTimeout = true
-		}
-		m.mu.Unlock()
+		refused = true
 	}
-	_, err := onvifCall(t.endpoint, t.user, t.pass, body+`</ContinuousMove>`)
-	return err
+	_, err = onvifCall(t.endpoint, t.user, t.pass, body+`</ContinuousMove>`)
+	return refused, err
 }
 
 // handlePTZ moves a camera: {"x": -1..1, "y": -1..1, "zoom": -1..1}, x to
