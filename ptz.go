@@ -316,7 +316,8 @@ var errClosing = errors.New("서버가 종료 중입니다")
 
 // StopAll stops every camera that may still be moving, before the server
 // exits: for a camera that takes no Timeout the stop armed by its last move
-// would otherwise never come. It returns once each has been sent a stop.
+// would otherwise never come. A stop that fails is sent again, as in Move;
+// it returns once each camera got one, or ran out of tries.
 func (m *PTZManager) StopAll() {
 	m.mu.Lock()
 	m.closed = true
@@ -342,7 +343,14 @@ func (m *PTZManager) StopAll() {
 			pc.gen++ // what the move armed stands down
 			t := pc.target
 			m.mu.Unlock()
-			t.command(0, 0, 0)
+			for i := 0; i < ptzStopTries; i++ {
+				if i > 0 {
+					time.Sleep(ptzStopGap)
+				}
+				if _, err := t.command(0, 0, 0); err == nil {
+					return
+				}
+			}
 		}()
 	}
 	wg.Wait()

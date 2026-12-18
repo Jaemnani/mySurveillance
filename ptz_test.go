@@ -414,3 +414,22 @@ func TestPTZSkipsWebPage(t *testing.T) {
 		t.Errorf("got %+v %v", got, ok)
 	}
 }
+
+// A stop that fails at shutdown is sent again before it returns.
+func TestPTZStopAllRetries(t *testing.T) {
+	defer func(g time.Duration) { ptzStopGap = g }(ptzStopGap)
+	ptzStopGap = 50 * time.Millisecond
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`, noTimeout: true}
+	url := startFakePTZ(t, f)
+	m := newPTZManager()
+	m.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url}}})
+	ptzInfoWait(m, "c")
+	m.Move("c", 1, 0, 0)
+	f.mu.Lock()
+	f.failStops = 1
+	f.mu.Unlock()
+	m.StopAll()
+	if calls := f.took(); len(calls) != 2 || !strings.Contains(calls[1], "<Stop ") {
+		t.Errorf("calls %q", calls)
+	}
+}
