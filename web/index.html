@@ -603,7 +603,10 @@ function load(c, url, start) {
       const f = lv && lv.details && lv.details.fragments.find(f => t >= f.start && t < f.start + f.duration);
       const next = f ? f.start + f.duration + 0.05 : t + 1;
       c.fails = c.fails.filter(x => now - x < 30000).concat(now);
-      if (c.fails.length > 3) { unload(c); c.retryAt = now + 3000; return; } // keeps failing: open anew a moment later
+      if (c.fails.length > 3) { // keeps failing: open anew a moment later, from the full stream for a while if it was the low-resolution one
+        if (c.isSub) c.subBadUntil = now + 60000;
+        unload(c); c.retryAt = now + 3000; return;
+      }
       keepPicture(c);
       const rec = start != null && c.rec;
       h.once(Hls.Events.MEDIA_ATTACHED, () => { // the repair attaches the video anew: move it there only then
@@ -725,7 +728,7 @@ function tick() {
       if (T < c.holdUntil) { held = held || {c, r, vt}; continue; } // skipped ahead past broken data
       if (!ref && Math.abs(vt - T) < 3000 + 1000 * rate) ref = {c, r, vt};
     }
-    if (!ref && !loading) ref = held;
+    if (!ref) ref = held; // with nothing else playing, the camera that skipped leads
     if (playing) {
       if (ref) {
         const v = ref.c.video;
