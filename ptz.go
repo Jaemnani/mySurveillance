@@ -136,10 +136,11 @@ func sameHost(xaddr string, dev *url.URL) string {
 
 // PTZManager finds out which cameras move and moves them.
 type PTZManager struct {
-	mu     sync.Mutex
-	cams   map[string]*ptzCam
-	probe  func(Camera) (ptzTarget, error)
-	closed bool // the server is stopping: no more moves
+	mu       sync.Mutex
+	cams     map[string]*ptzCam
+	retiring map[*ptzCam]bool // removed or changed while moving: being stopped
+	probe    func(Camera) (ptzTarget, error)
+	closed   bool // the server is stopping: no more moves
 }
 
 type ptzCam struct {
@@ -155,7 +156,7 @@ type ptzCam struct {
 }
 
 func newPTZManager() *PTZManager {
-	return &PTZManager{cams: map[string]*ptzCam{}, probe: ptzProbe}
+	return &PTZManager{cams: map[string]*ptzCam{}, retiring: map[*ptzCam]bool{}, probe: ptzProbe}
 }
 
 // Apply follows the camera list: network cameras are asked again when their
@@ -171,8 +172,11 @@ func (m *PTZManager) Apply(cfg Config) {
 	}
 	for id, pc := range m.cams {
 		if c, ok := want[id]; !ok || c.URL != pc.cam.URL || c.PTZ != pc.cam.PTZ {
-			if pc.halt != nil { // it may be moving: stop it now, at its old address
-				pc.halt.Stop()
+			if pc.halt != nil || pc.moved { // it may be moving: stop it now, at its old address
+				if pc.halt != nil {
+					pc.halt.Stop()
+				}
+				m.retiring[pc] = true
 				pc.halt = m.haltAfter(pc, pc.gen, pc.target, 0, ptzStopTries)
 			}
 			delete(m.cams, id)
@@ -260,6 +264,10 @@ func (m *PTZManager) Move(id string, x, y, z float64) error {
 		m.mu.Unlock()
 		return errClosing
 	}
+	if m.cams[id] != pc { // removed or changed meanwhile
+		m.mu.Unlock()
+		return errNoPTZ
+	}
 	t := pc.target
 	pc.gen++
 	gen := pc.gen
@@ -306,6 +314,9 @@ func (m *PTZManager) haltAfter(pc *ptzCam, gen int, t ptzTarget, d time.Duration
 		if err == nil {
 			pc.moved = false
 		}
+		if err == nil || tries <= 1 {
+			delete(m.retiring, pc)
+		}
 		if pc.halt = nil; err != nil && tries > 1 {
 			pc.halt = m.haltAfter(pc, gen, t, ptzStopGap, tries-1)
 		}
@@ -316,19 +327,25 @@ var errClosing = errors.New("서버가 종료 중입니다")
 
 // StopAll stops every camera that may still be moving, before the server
 // exits: for a camera that takes no Timeout the stop armed by its last move
-// would otherwise never come. A stop that fails is sent again, as in Move;
+// would otherwise never come; cameras removed or changed while being
+// stopped included. A stop that fails is sent again, as in Move;
 // it returns once each camera got one, or ran out of tries.
 func (m *PTZManager) StopAll() {
 	m.mu.Lock()
 	m.closed = true
 	var moved []*ptzCam
 	for _, pc := range m.cams {
+		if pc.moved {
+			moved = append(moved, pc)
+		}
+	}
+	for pc := range m.retiring {
+		moved = append(moved, pc)
+	}
+	for _, pc := range moved {
 		if pc.halt != nil {
 			pc.halt.Stop()
 			pc.halt = nil
-		}
-		if pc.moved {
-			moved = append(moved, pc)
 		}
 	}
 	m.mu.Unlock()

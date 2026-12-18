@@ -433,3 +433,28 @@ func TestPTZStopAllRetries(t *testing.T) {
 		t.Errorf("calls %q", calls)
 	}
 }
+
+// A camera removed while moving, whose stop failed and waits to be sent
+// again, is stopped at shutdown before it returns.
+func TestPTZStopAllRetiring(t *testing.T) {
+	defer func(g time.Duration) { ptzStopGap = g }(ptzStopGap)
+	ptzStopGap = time.Hour // the retry would come too late
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`, noTimeout: true}
+	url := startFakePTZ(t, f)
+	m := newPTZManager()
+	m.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url}}})
+	ptzInfoWait(m, "c")
+	m.Move("c", 1, 0, 0)
+	f.mu.Lock()
+	f.failStops = 1
+	f.mu.Unlock()
+	m.Apply(Config{})
+	time.Sleep(100 * time.Millisecond) // its stop failed
+	if calls := f.took(); len(calls) != 1 {
+		t.Fatalf("before shutdown: %q", calls)
+	}
+	m.StopAll()
+	if calls := f.took(); len(calls) != 2 || !strings.Contains(calls[1], "<Stop ") {
+		t.Errorf("calls %q", calls)
+	}
+}
