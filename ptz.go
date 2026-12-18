@@ -145,6 +145,7 @@ type ptzCam struct {
 	nextTry time.Time
 	halt    *time.Timer // stops the camera if no newer command comes (see Move)
 	gen     int         // counts commands, so a stop armed for an older one stands down
+	cmdMu   sync.Mutex  // one command at a time, so they reach the camera in the order counted
 }
 
 func newPTZManager() *PTZManager {
@@ -238,10 +239,16 @@ var ptzStopTries, ptzStopGap = 3, time.Second
 func (m *PTZManager) Move(id string, x, y, z float64) error {
 	m.mu.Lock()
 	pc := m.cams[id]
-	if pc == nil || !pc.known || !(pc.target.info.Pan || pc.target.info.Zoom) {
-		m.mu.Unlock()
+	ok := pc != nil && pc.known && (pc.target.info.Pan || pc.target.info.Zoom)
+	m.mu.Unlock()
+	if !ok {
 		return errNoPTZ
 	}
+	// Viewers may send at the same time: a stop must not reach the camera
+	// before a move counted earlier. (Never taken while holding m.mu.)
+	pc.cmdMu.Lock()
+	defer pc.cmdMu.Unlock()
+	m.mu.Lock()
 	t := pc.target
 	pc.gen++
 	gen := pc.gen
@@ -258,9 +265,6 @@ func (m *PTZManager) Move(id string, x, y, z float64) error {
 	if refused {
 		pc.target.noTimeout = true
 	}
-	if pc.gen != gen {
-		return err // a newer command took over
-	}
 	if x != 0 || y != 0 || z != 0 {
 		pc.halt = m.haltAfter(pc, gen, t, ptzHold, ptzStopTries) // even if it failed: it may have arrived
 	} else if err != nil {
@@ -273,18 +277,17 @@ func (m *PTZManager) Move(id string, x, y, z float64) error {
 // then, trying up to tries times; m.mu is held.
 func (m *PTZManager) haltAfter(pc *ptzCam, gen int, t ptzTarget, d time.Duration, tries int) *time.Timer {
 	return time.AfterFunc(d, func() {
+		pc.cmdMu.Lock()
+		defer pc.cmdMu.Unlock()
 		m.mu.Lock()
 		current := pc.gen == gen
 		m.mu.Unlock()
 		if !current {
-			return
+			return // a newer command came
 		}
 		_, err := t.command(0, 0, 0)
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if pc.gen != gen {
-			return
-		}
 		if pc.halt = nil; err != nil && tries > 1 {
 			pc.halt = m.haltAfter(pc, gen, t, ptzStopGap, tries-1)
 		}

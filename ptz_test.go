@@ -19,8 +19,9 @@ type fakePTZCamera struct {
 	noPTZ     bool   // no PTZ service at all
 	noTimeout bool   // refuses ContinuousMove with a Timeout
 	password  string
-	failMoves bool // answers moves with an error
-	failStops int  // answers this many stops with an error
+	failMoves bool          // answers moves with an error
+	failStops int           // answers this many stops with an error
+	moveDelay time.Duration // takes this long to handle a move
 	calls     []string
 }
 
@@ -29,6 +30,9 @@ const continuousPT = `<tt:ContinuousPanTiltVelocitySpace><tt:URI>x</tt:URI></tt:
 func (f *fakePTZCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
 	body := string(b)
+	if strings.Contains(body, "<ContinuousMove") && f.moveDelay > 0 {
+		time.Sleep(f.moveDelay)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.password != "" && !strings.Contains(body, "<Username>admin</Username>") {
@@ -338,5 +342,26 @@ func TestPTZStopsInAnyCase(t *testing.T) {
 	time.Sleep(2 * ptzHold)
 	if n := stops(f); n != 2 {
 		t.Errorf("the newer move was not stopped: %d stops", n)
+	}
+}
+
+// Two viewers at once: a stop sent while a slow move is on its way reaches
+// the camera after it.
+func TestPTZCommandsInOrder(t *testing.T) {
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`, noTimeout: true, moveDelay: 300 * time.Millisecond}
+	url := startFakePTZ(t, f)
+	m := newPTZManager()
+	m.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url}}})
+	ptzInfoWait(m, "c")
+	m.Move("c", 1, 0, 0) // learns that the camera takes no Timeout
+	m.Move("c", 0, 0, 0)
+	done := make(chan struct{})
+	go func() { m.Move("c", 1, 0, 0); close(done) }()
+	time.Sleep(50 * time.Millisecond)
+	m.Move("c", 0, 0, 0)
+	<-done
+	calls := f.took()
+	if len(calls) != 4 || !strings.Contains(calls[2], "<ContinuousMove") || !strings.Contains(calls[3], "<Stop ") {
+		t.Errorf("order %q", calls)
 	}
 }
