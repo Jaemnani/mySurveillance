@@ -544,7 +544,21 @@ $('hqBtn').onclick = () => { layout.hq = !layout.hq; saveLayout(); buildGrid(); 
 $('autoBtn').onclick = () => { layout.auto = true; saveLayout(); buildGrid(); };
 
 /* ---------- players ---------- */
+// The picture on screen is kept as the poster while a player is closed and
+// opened anew, so the cell shows it instead of going black meanwhile.
+const keepCanvas = document.createElement('canvas');
+function keepPicture(c) {
+  const v = c.video;
+  if (v.readyState < 2 || !v.videoWidth) return;
+  try {
+    const w = Math.min(960, v.videoWidth);
+    keepCanvas.width = w; keepCanvas.height = Math.round(v.videoHeight * w / v.videoWidth);
+    keepCanvas.getContext('2d').drawImage(v, 0, 0, keepCanvas.width, keepCanvas.height);
+    v.poster = keepCanvas.toDataURL('image/jpeg', 0.8);
+  } catch {}
+}
 function unload(c) {
+  keepPicture(c);
   if (c.hls) { c.hls.destroy(); c.hls = null; }
   if (c.video.getAttribute('src')) { c.video.removeAttribute('src'); c.video.load(); }
   c.key = '';
@@ -578,6 +592,24 @@ function load(c, url, start) {
         unload(c); c.retryAt = now + 3000;
       }
     });
+    // A picture the browser cannot decode (the camera sent broken data)
+    // stops the video for good, and hls.js does not notice: the player is
+    // repaired at once, past the part with the broken data, instead of
+    // standing frozen until the stall check reopens it.
+    c.video.onerror = () => {
+      const v = c.video;
+      if (c.hls !== h || !v.error || v.error.code !== MediaError.MEDIA_ERR_DECODE) return;
+      const now = Date.now(), t = v.currentTime, lv = h.levels && h.levels[Math.max(0, h.currentLevel)];
+      const f = lv && lv.details && lv.details.fragments.find(f => t >= f.start && t < f.start + f.duration);
+      const next = f ? f.start + f.duration + 0.05 : t + 1;
+      c.fails = c.fails.filter(x => now - x < 30000).concat(now);
+      if (c.fails.length > 3) { unload(c); c.retryAt = now + 3000; return; } // keeps failing: open anew a moment later
+      keepPicture(c);
+      h.recoverMediaError();
+      v.currentTime = next;
+      if (start != null && c.rec) c.skipTo = c.rec.start + next * 1000; // the clock catches up before playback is lined up again
+      v.play().catch(() => {});
+    };
     h.loadSource(url); h.attachMedia(c.video);
   } else {
     c.video.src = url;
@@ -661,6 +693,7 @@ function goLive() { mode = 'live'; playing = true; T = Date.now(); tlFree = fals
 function seek(t) {
   if (t > Date.now() - LIVE_EDGE) return goLive();
   mode = 'play'; T = t; tlFree = false;
+  for (const c of cells) c.skipTo = 0; // a jump lines every player up again
 }
 function tick() {
   const now = Date.now(), dt = now - lastTick; lastTick = now;
@@ -726,6 +759,7 @@ function syncCell(c, now, rate) {
     c.dl.classList.add('hide'); c.rec = null;
     if (cam.state !== 'recording') {
       if (c.key) unload(c);
+      c.video.removeAttribute('poster'); // an old picture must not pass for live
       c.msg.textContent = cam.state === 'retrying' ? '재연결 중 — ' + (cam.error || '') : cam.state === 'starting' ? '카메라에 연결 중…' : '녹화가 꺼져 있습니다';
       return;
     }
@@ -762,7 +796,7 @@ function syncCell(c, now, rate) {
   const grown = T > c.loadedEnd - 2000 && r.end > c.loadedEnd + 4000;
   if ((c.key !== r.file || grown) && now > c.retryAt) {
     load(c, r.url.replace(/\.mp4$/, '.m3u8'), pos); c.key = r.file; c.loadedEnd = r.end;
-  } else if (c.key === r.file && v.readyState >= 1 && !v.seeking && Math.abs(v.currentTime - pos) > 1.5 + rate) {
+  } else if (c.key === r.file && v.readyState >= 1 && !v.seeking && !(T < c.skipTo) && Math.abs(v.currentTime - pos) > 1.5 + rate) {
     v.currentTime = Math.max(0, pos);
   }
   c.msg.textContent = v.readyState >= 2 ? '' : '녹화 영상 불러오는 중…';
