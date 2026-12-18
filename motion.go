@@ -397,6 +397,10 @@ type motionWorker struct {
 	// ns, 0 while not written) and its codec once known.
 	liveAt    atomic.Int64
 	liveCodec atomic.Value // string
+	// Restarts to bring back a failed live output: the wait before the next
+	// one may happen, and the earliest time for it (see liveDead).
+	liveGap     time.Duration
+	liveRetryAt time.Time
 }
 
 // liveFresh is how long the low-resolution live output may go without a new
@@ -406,6 +410,16 @@ const liveFresh = 25 * time.Second
 
 // liveCheck is how often the low-resolution live output is looked at.
 const liveCheck = 2 * time.Second
+
+// A live output that failed (ffmpeg drops it and goes on analyzing) is
+// brought back by restarting the analyzer once it has written nothing for
+// liveDead while pictures still come. Restarts that do not help wait longer
+// each time, from liveRetryMin up to liveRetryMax, so a live output that
+// cannot work costs the analysis a moment now and then, not every minute.
+var (
+	liveDead                   = time.Minute
+	liveRetryMin, liveRetryMax = 2 * time.Minute, 30 * time.Minute
+)
 
 // liveReady reports whether the low-resolution live output works and plays
 // everywhere: only H.264 is offered, as some browsers cannot play H.265.
@@ -545,7 +559,7 @@ func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensi
 	}
 
 	var tailMu sync.Mutex
-	var tail string
+	var tail, liveErr string // the last error, and why the live output failed
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
@@ -553,6 +567,9 @@ func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensi
 		for sc.Scan() {
 			tailMu.Lock()
 			tail = sc.Text()
+			if liveErr == "" && strings.Contains(tail, "Slave muxer") { // tee: "Slave muxer #0 failed: ..."
+				liveErr = tail
+			}
 			tailMu.Unlock()
 		}
 		io.Copy(io.Discard, stderr)
@@ -562,13 +579,13 @@ func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensi
 	// way the read below then fails and the loop ends.
 	var lastPic atomic.Int64
 	lastPic.Store(time.Now().UnixNano())
-	var stalled atomic.Bool
+	var stalled, liveDown atomic.Bool
 	readDone, watchDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(watchDone)
 		t := time.NewTicker(liveCheck)
 		defer t.Stop()
-		liveSig := ""
+		liveSig, liveSince := "", time.Now() // liveSince: the start, or the newest segment
 		for {
 			select {
 			case <-readDone:
@@ -584,6 +601,14 @@ func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensi
 							w.liveCodec.Store(liveCodec(liveDir))
 						}
 						w.liveAt.Store(time.Now().UnixNano())
+						liveSince, w.liveGap = time.Now(), 0
+					} else if now := time.Now(); now.Sub(liveSince) > liveDead && now.Sub(time.Unix(0, lastPic.Load())) < liveDead &&
+						!now.Before(w.liveRetryAt) {
+						w.liveGap = min(max(2*w.liveGap, liveRetryMin), liveRetryMax)
+						w.liveRetryAt = now.Add(w.liveGap)
+						liveDown.Store(true)
+						cmd.Process.Kill()
+						return
 					}
 				}
 				if time.Since(time.Unix(0, lastPic.Load())) > motionStall {
@@ -628,6 +653,12 @@ func (w *motionWorker) runOnce(ctx context.Context, src motionSource, sens sensi
 	switch {
 	case stalled.Load():
 		return frames, errors.New("영상이 들어오지 않습니다")
+	case liveDown.Load():
+		why := liveErr
+		if why == "" {
+			why = tail
+		}
+		return frames, fmt.Errorf("실시간 저화질 출력이 %s 동안 멈춤: %s", liveDead, redact(why))
 	case tail != "":
 		return frames, errors.New(redact(tail))
 	case werr != nil:
