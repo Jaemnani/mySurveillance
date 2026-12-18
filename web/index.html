@@ -599,17 +599,23 @@ function load(c, url, start) {
     c.video.onerror = () => {
       const v = c.video;
       if (c.hls !== h || !v.error || v.error.code !== MediaError.MEDIA_ERR_DECODE) return;
-      const now = Date.now(), t = v.currentTime, lv = h.levels && h.levels[Math.max(0, h.currentLevel)];
+      const now = Date.now(), t = v.currentTime || c.playedAt, lv = h.levels && h.levels[Math.max(0, h.currentLevel)];
       const f = lv && lv.details && lv.details.fragments.find(f => t >= f.start && t < f.start + f.duration);
       const next = f ? f.start + f.duration + 0.05 : t + 1;
       c.fails = c.fails.filter(x => now - x < 30000).concat(now);
       if (c.fails.length > 3) { unload(c); c.retryAt = now + 3000; return; } // keeps failing: open anew a moment later
       keepPicture(c);
+      const rec = start != null && c.rec;
+      h.once(Hls.Events.MEDIA_ATTACHED, () => { // the repair attaches the video anew: move it there only then
+        if (c.hls !== h) return;
+        v.currentTime = next;
+        if (rec && mode === 'play' && c.rec === rec) T = Math.max(T, rec.start + next * 1000); // a recording: the clock (every camera) skips along
+        v.play().catch(() => {});
+      });
       h.recoverMediaError();
-      v.currentTime = next;
-      if (start != null && c.rec) c.skipTo = c.rec.start + next * 1000; // the clock catches up before playback is lined up again
-      v.play().catch(() => {});
     };
+    c.playedAt = 0;
+    c.video.ontimeupdate = () => { if (c.hls === h && c.video.readyState >= 2) c.playedAt = c.video.currentTime; }; // the element forgets it on an error
     h.loadSource(url); h.attachMedia(c.video);
   } else {
     c.video.src = url;
@@ -693,7 +699,6 @@ function goLive() { mode = 'live'; playing = true; T = Date.now(); tlFree = fals
 function seek(t) {
   if (t > Date.now() - LIVE_EDGE) return goLive();
   mode = 'play'; T = t; tlFree = false;
-  for (const c of cells) c.skipTo = 0; // a jump lines every player up again
 }
 function tick() {
   const now = Date.now(), dt = now - lastTick; lastTick = now;
@@ -796,7 +801,7 @@ function syncCell(c, now, rate) {
   const grown = T > c.loadedEnd - 2000 && r.end > c.loadedEnd + 4000;
   if ((c.key !== r.file || grown) && now > c.retryAt) {
     load(c, r.url.replace(/\.mp4$/, '.m3u8'), pos); c.key = r.file; c.loadedEnd = r.end;
-  } else if (c.key === r.file && v.readyState >= 1 && !v.seeking && !(T < c.skipTo) && Math.abs(v.currentTime - pos) > 1.5 + rate) {
+  } else if (c.key === r.file && v.readyState >= 1 && !v.seeking && Math.abs(v.currentTime - pos) > 1.5 + rate) {
     v.currentTime = Math.max(0, pos);
   }
   c.msg.textContent = v.readyState >= 2 ? '' : '녹화 영상 불러오는 중…';
