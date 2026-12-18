@@ -30,8 +30,11 @@ const continuousPT = `<tt:ContinuousPanTiltVelocitySpace><tt:URI>x</tt:URI></tt:
 func (f *fakePTZCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
 	body := string(b)
-	if strings.Contains(body, "<ContinuousMove") && f.moveDelay > 0 {
-		time.Sleep(f.moveDelay)
+	f.mu.Lock()
+	delay := f.moveDelay
+	f.mu.Unlock()
+	if strings.Contains(body, "<ContinuousMove") && delay > 0 {
+		time.Sleep(delay)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -363,5 +366,33 @@ func TestPTZCommandsInOrder(t *testing.T) {
 	calls := f.took()
 	if len(calls) != 4 || !strings.Contains(calls[2], "<ContinuousMove") || !strings.Contains(calls[3], "<Stop ") {
 		t.Errorf("order %q", calls)
+	}
+}
+
+// Shutting down stops a camera that is still moving (one that takes no
+// Timeout would go on for good), waits for a move on its way, and takes no
+// more moves.
+func TestPTZStopAll(t *testing.T) {
+	f := &fakePTZCamera{nodes: continuousPT + `<tt:AbsolutePanTiltPositionSpace/>`, noTimeout: true}
+	url := startFakePTZ(t, f)
+	m := newPTZManager()
+	m.Apply(Config{Cameras: []Camera{{ID: "c", Name: "c", Type: "rtsp", URL: url}, {ID: "d", Name: "d", Type: "rtsp", URL: url}}})
+	ptzInfoWait(m, "c")
+	ptzInfoWait(m, "d")
+	m.Move("c", 1, 0, 0) // learns that the camera takes no Timeout
+	m.Move("d", 1, 0, 0)
+	m.Move("d", 0, 0, 0) // d is still
+	f.mu.Lock()
+	f.moveDelay = 200 * time.Millisecond
+	f.mu.Unlock()
+	go m.Move("c", 0, 1, 0)
+	time.Sleep(50 * time.Millisecond)
+	m.StopAll()
+	calls := f.took()
+	if n := len(calls); n != 5 || !strings.Contains(calls[3], "<ContinuousMove") || !strings.Contains(calls[4], "<Stop ") {
+		t.Errorf("calls %q", calls)
+	}
+	if err := m.Move("c", 1, 0, 0); err != errClosing {
+		t.Errorf("a move after StopAll: %v", err)
 	}
 }

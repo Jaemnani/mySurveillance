@@ -132,9 +132,10 @@ func sameHost(xaddr string, dev *url.URL) string {
 
 // PTZManager finds out which cameras move and moves them.
 type PTZManager struct {
-	mu    sync.Mutex
-	cams  map[string]*ptzCam
-	probe func(Camera) (ptzTarget, error)
+	mu     sync.Mutex
+	cams   map[string]*ptzCam
+	probe  func(Camera) (ptzTarget, error)
+	closed bool // the server is stopping: no more moves
 }
 
 type ptzCam struct {
@@ -146,6 +147,7 @@ type ptzCam struct {
 	halt    *time.Timer // stops the camera if no newer command comes (see Move)
 	gen     int         // counts commands, so a stop armed for an older one stands down
 	cmdMu   sync.Mutex  // one command at a time, so they reach the camera in the order counted
+	moved   bool        // a move was sent and no stop got through since
 }
 
 func newPTZManager() *PTZManager {
@@ -244,11 +246,16 @@ func (m *PTZManager) Move(id string, x, y, z float64) error {
 	if !ok {
 		return errNoPTZ
 	}
+	moving := x != 0 || y != 0 || z != 0
 	// Viewers may send at the same time: a stop must not reach the camera
 	// before a move counted earlier. (Never taken while holding m.mu.)
 	pc.cmdMu.Lock()
 	defer pc.cmdMu.Unlock()
 	m.mu.Lock()
+	if m.closed && moving { // checked where moved is set, so StopAll sees every move it lets through
+		m.mu.Unlock()
+		return errClosing
+	}
 	t := pc.target
 	pc.gen++
 	gen := pc.gen
@@ -256,6 +263,7 @@ func (m *PTZManager) Move(id string, x, y, z float64) error {
 		pc.halt.Stop()
 		pc.halt = nil
 	}
+	pc.moved = pc.moved || moving
 	m.mu.Unlock()
 
 	refused, err := t.command(x, y, z)
@@ -265,7 +273,10 @@ func (m *PTZManager) Move(id string, x, y, z float64) error {
 	if refused {
 		pc.target.noTimeout = true
 	}
-	if x != 0 || y != 0 || z != 0 {
+	if !moving && err == nil {
+		pc.moved = false
+	}
+	if moving {
 		pc.halt = m.haltAfter(pc, gen, t, ptzHold, ptzStopTries) // even if it failed: it may have arrived
 	} else if err != nil {
 		pc.halt = m.haltAfter(pc, gen, t, ptzStopGap, ptzStopTries-1)
@@ -288,10 +299,49 @@ func (m *PTZManager) haltAfter(pc *ptzCam, gen int, t ptzTarget, d time.Duration
 		_, err := t.command(0, 0, 0)
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if err == nil {
+			pc.moved = false
+		}
 		if pc.halt = nil; err != nil && tries > 1 {
 			pc.halt = m.haltAfter(pc, gen, t, ptzStopGap, tries-1)
 		}
 	})
+}
+
+var errClosing = errors.New("서버가 종료 중입니다")
+
+// StopAll stops every camera that may still be moving, before the server
+// exits: for a camera that takes no Timeout the stop armed by its last move
+// would otherwise never come. It returns once each has been sent a stop.
+func (m *PTZManager) StopAll() {
+	m.mu.Lock()
+	m.closed = true
+	var moved []*ptzCam
+	for _, pc := range m.cams {
+		if pc.halt != nil {
+			pc.halt.Stop()
+			pc.halt = nil
+		}
+		if pc.moved {
+			moved = append(moved, pc)
+		}
+	}
+	m.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, pc := range moved {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pc.cmdMu.Lock() // after a move on its way
+			defer pc.cmdMu.Unlock()
+			m.mu.Lock()
+			pc.gen++ // what the move armed stands down
+			t := pc.target
+			m.mu.Unlock()
+			t.command(0, 0, 0)
+		}()
+	}
+	wg.Wait()
 }
 
 // command sends one move (or, all zero, a stop) to the camera. refused

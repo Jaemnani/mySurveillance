@@ -195,6 +195,7 @@ func runApp(ctx context.Context, dataDir string) error {
 		log.Printf("웹 서버 오류: %v", err)
 	}
 	log.Printf("종료 중: 녹화 파일을 마무리합니다")
+	a.ptz.StopAll()
 	a.motion.StopAll()
 	a.mgr.StopAll()
 	sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
