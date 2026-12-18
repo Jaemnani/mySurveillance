@@ -257,6 +257,51 @@ func TestMotionLiveSub(t *testing.T) {
 	}
 }
 
+// A live output that fails from the start (here the copied stream is raw
+// video, which fMP4 cannot hold) restarts the analyzer to bring it back, and
+// says why; a restart soon after that is held back, so the analysis then runs
+// on without it.
+func TestMotionLiveRevive(t *testing.T) {
+	ff := testFFmpeg(t)
+	defer func(d, lo, hi time.Duration) { liveDead, liveRetryMin, liveRetryMax = d, lo, hi }(liveDead, liveRetryMin, liveRetryMax)
+	liveDead, liveRetryMin, liveRetryMax = 3*time.Second, time.Minute, 4*time.Minute
+	dir := t.TempDir()
+	w := &motionWorker{spec: motionSpec{Cam: Camera{ID: "c"}, StorageDir: dir, FFmpeg: ff}, sink: func(MotionEvent) {}}
+	src := motionSource{name: "test", input: []string{"-re", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=10:d=8"}, liveDir: "live-sub/c"}
+
+	began := time.Now()
+	frames, err := w.runOnce(context.Background(), src, sensitivities["medium"])
+	if took := time.Since(began); err == nil || !strings.Contains(err.Error(), "실시간 저화질 출력") || !strings.Contains(err.Error(), "Slave muxer") ||
+		took > 6500*time.Millisecond || frames == 0 {
+		t.Fatalf("after %v, %d pictures: err %v", took, frames, err)
+	}
+	if w.liveGap != time.Minute || time.Until(w.liveRetryAt) < 50*time.Second {
+		t.Errorf("next restart after %v, in %v", w.liveGap, time.Until(w.liveRetryAt))
+	}
+
+	frames, err = w.runOnce(context.Background(), src, sensitivities["medium"])
+	if frames != 8*motionFPS {
+		t.Errorf("held back: %d pictures, want the whole input (err %v)", frames, err)
+	}
+	w.liveRetryAt = time.Time{}
+	w.runOnce(context.Background(), src, sensitivities["medium"])
+	if w.liveGap != 2*time.Minute {
+		t.Errorf("second restart waits %v", w.liveGap)
+	}
+
+	// Once the live output works again, a later failure is not held back by
+	// the waits of the earlier ones.
+	clip := filepath.Join(dir, "clip.mp4")
+	if out, err := exec.Command(ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=10:d=5",
+		"-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p", clip).CombinedOutput(); err != nil {
+		t.Skipf("no H.264 encoder: %v %s", err, out)
+	}
+	w.runOnce(context.Background(), motionSource{name: "test", input: []string{"-re", "-i", clip}, liveDir: "live-sub/c"}, sensitivities["medium"])
+	if w.liveGap != 0 || !w.liveRetryAt.IsZero() {
+		t.Errorf("after the live output worked: wait %v, next restart at %v", w.liveGap, w.liveRetryAt)
+	}
+}
+
 // The camera's clock overlay changes every second in the same spot, and its
 // minute digit once a minute: both are learned as part of the scene, and
 // someone walking by is still seen.
