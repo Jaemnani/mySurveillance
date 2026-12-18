@@ -594,7 +594,21 @@ function ptzStop(c) {
 }
 
 /* ---------- players ---------- */
+// The picture on screen is kept as the poster while a player is closed and
+// opened anew, so the cell shows it instead of going black meanwhile.
+const keepCanvas = document.createElement('canvas');
+function keepPicture(c) {
+  const v = c.video;
+  if (v.readyState < 2 || !v.videoWidth) return;
+  try {
+    const w = Math.min(960, v.videoWidth);
+    keepCanvas.width = w; keepCanvas.height = Math.round(v.videoHeight * w / v.videoWidth);
+    keepCanvas.getContext('2d').drawImage(v, 0, 0, keepCanvas.width, keepCanvas.height);
+    v.poster = keepCanvas.toDataURL('image/jpeg', 0.8);
+  } catch {}
+}
 function unload(c) {
+  keepPicture(c);
   if (c.hls) { c.hls.destroy(); c.hls = null; }
   if (c.video.getAttribute('src')) { c.video.removeAttribute('src'); c.video.load(); }
   c.key = '';
@@ -628,6 +642,36 @@ function load(c, url, start) {
         unload(c); c.retryAt = now + 3000;
       }
     });
+    // A picture the browser cannot decode (the camera sent broken data)
+    // stops the video for good, and hls.js does not notice: the player is
+    // repaired at once, past the part with the broken data, instead of
+    // standing frozen until the stall check reopens it.
+    c.video.onerror = () => {
+      const v = c.video;
+      if (c.hls !== h || !v.error || v.error.code !== MediaError.MEDIA_ERR_DECODE) return;
+      const now = Date.now(), t = v.currentTime || c.playedAt, lv = h.levels && h.levels[Math.max(0, h.currentLevel)];
+      const f = lv && lv.details && lv.details.fragments.find(f => t >= f.start && t < f.start + f.duration);
+      const next = f ? f.start + f.duration + 0.05 : t + 1;
+      c.fails = c.fails.filter(x => now - x < 30000).concat(now);
+      if (c.fails.length > 3) { // keeps failing: open anew a moment later, from the full stream for a while if it was the low-resolution one
+        if (c.isSub) c.subBadUntil = now + 60000;
+        unload(c); c.retryAt = now + 3000; return;
+      }
+      keepPicture(c);
+      const rec = start != null && c.rec, jumps = seekCount;
+      h.once(Hls.Events.MEDIA_ATTACHED, () => { // the repair attaches the video anew: move it there only then
+        if (c.hls !== h || seekCount !== jumps) return; // the viewer moved meanwhile: that wins
+        v.currentTime = next;
+        // A recording is not pulled back into the broken part until the
+        // clock has passed it (the clock follows it only when no other
+        // camera is playing).
+        if (rec && c.rec && c.rec.file === rec.file) c.holdUntil = rec.start + next * 1000; // the list may have been refreshed meanwhile
+        v.play().catch(() => {});
+      });
+      h.recoverMediaError();
+    };
+    c.playedAt = 0;
+    c.video.ontimeupdate = () => { if (c.hls === h && c.video.readyState >= 2) c.playedAt = c.video.currentTime; }; // the element forgets it on an error
     h.loadSource(url); h.attachMedia(c.video);
   } else {
     c.video.src = url;
@@ -708,9 +752,11 @@ const findRec = (list, t) => list.find(r => t >= r.start && t < r.end) || list.f
 let mode = 'live', T = Date.now(), playing = true, lastTick = Date.now();
 const LIVE_EDGE = 15000; // closer to now than this is simply live
 function goLive() { mode = 'live'; playing = true; T = Date.now(); tlFree = false; }
+let seekCount = 0; // jumps by the viewer, so a repair under way does not undo one
 function seek(t) {
   if (t > Date.now() - LIVE_EDGE) return goLive();
-  mode = 'play'; T = t; tlFree = false;
+  mode = 'play'; T = t; tlFree = false; seekCount++;
+  for (const c of cells) c.holdUntil = 0; // a jump lines every player up again
 }
 function tick() {
   const now = Date.now(), dt = now - lastTick; lastTick = now;
@@ -720,7 +766,7 @@ function tick() {
   else {
     // The clock follows the first camera that is actually playing, so a slow
     // network pauses time instead of making the picture jump.
-    let ref = null, loading = false, any = false, loaded = true, next = Infinity;
+    let ref = null, held = null, loading = false, any = false, loaded = true, next = Infinity;
     for (const c of cells) {
       if (!c.cam || hiddenCell(c)) continue;
       const e = recEntry(c.cam, T), r = findRec(e.list, T);
@@ -730,8 +776,10 @@ function tick() {
       const v = c.video;
       if (c.key !== r.file || v.readyState < 3 || v.seeking) { loading = true; continue; }
       const vt = r.start + v.currentTime * 1000;
+      if (T < c.holdUntil) { held = held || {c, r, vt}; continue; } // skipped ahead past broken data
       if (!ref && Math.abs(vt - T) < 3000 + 1000 * rate) ref = {c, r, vt};
     }
+    if (!ref) ref = held; // with nothing else playing, the camera that skipped leads
     if (playing) {
       if (ref) {
         const v = ref.c.video;
@@ -782,6 +830,7 @@ function syncCell(c, now, rate) {
     c.dl.classList.add('hide'); c.rec = null;
     if (cam.state !== 'recording') {
       if (c.key) unload(c);
+      c.video.removeAttribute('poster'); // an old picture must not pass for live
       c.msg.textContent = cam.state === 'retrying' ? '재연결 중 — ' + (cam.error || '') : cam.state === 'starting' ? '카메라에 연결 중…' : '녹화가 꺼져 있습니다';
       return;
     }
@@ -818,7 +867,7 @@ function syncCell(c, now, rate) {
   const grown = T > c.loadedEnd - 2000 && r.end > c.loadedEnd + 4000;
   if ((c.key !== r.file || grown) && now > c.retryAt) {
     load(c, r.url.replace(/\.mp4$/, '.m3u8'), pos); c.key = r.file; c.loadedEnd = r.end;
-  } else if (c.key === r.file && v.readyState >= 1 && !v.seeking && Math.abs(v.currentTime - pos) > 1.5 + rate) {
+  } else if (c.key === r.file && v.readyState >= 1 && !v.seeking && !(T < c.holdUntil) && Math.abs(v.currentTime - pos) > 1.5 + rate) {
     v.currentTime = Math.max(0, pos);
   }
   c.msg.textContent = v.readyState >= 2 ? '' : '녹화 영상 불러오는 중…';
