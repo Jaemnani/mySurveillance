@@ -61,6 +61,7 @@ h3{margin:0 0 8px;font-size:16px}
 .cell{position:relative;background:#05070a;overflow:hidden;min-width:0;min-height:0}
 .cell.big{grid-column:span 2;grid-row:span 2}
 .cell video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;transform-origin:0 0}
+.cell video::-webkit-media-controls,.cell video::-webkit-media-controls-start-playback-button,.cell video::-webkit-media-controls-overlay-play-button{display:none!important;-webkit-appearance:none}
 .cell{touch-action:none} /* pinch zooms the picture, not the page */
 .cell{container-type:inline-size}
 @container (max-width:300px){.cell .tag .addr{display:none}}
@@ -450,7 +451,11 @@ function buildGrid() {
   g.style.gridAutoFlow = 'dense';
   g.className = (layout.fit === 'cover' ? 'cover' : '') + (editing ? ' edit' : '');
   g.replaceChildren(...layout.cells.map((lc, i) => {
-    const video = el('video', {muted: true, autoplay: true, playsInline: true});
+    // The page is the player: the browser's own controls (play, speed, picture
+    // in picture, iOS's play button) never show in a cell.
+    const video = el('video', {muted: true, autoplay: true, playsInline: true, controls: false, disablePictureInPicture: true, disableRemotePlayback: true});
+    video.setAttribute('controlslist', 'nodownload noplaybackrate noremoteplayback nofullscreen');
+    video.oncontextmenu = e => e.preventDefault(); // its menu could turn the controls on
     const tag = el('div', {className: 'tag'}), msg = el('div', {className: 'msg'});
     const mute = el('button', {textContent: '소리 꺼짐', title: '이 화면의 소리 켜기/끄기'});
     mute.onclick = e => { e.stopPropagation(); video.muted = !video.muted; mute.textContent = video.muted ? '소리 꺼짐' : '소리 켜짐'; };
@@ -814,6 +819,7 @@ function markMotion(c, now) {
 }
 function syncCell(c, now, rate) {
   const cam = camById(c.cam), v = c.video;
+  if (v.controls) v.controls = false; // however they were turned on
   c.tag.classList.toggle('hide', !cam);
   if (!cam) { c.ptz.classList.add('hide'); c.ptz.dataset.s = ''; ptzStop(c); if (c.key) unload(c); c.msg.textContent = editing ? '' : '비어 있는 칸'; c.dl.classList.add('hide'); return; }
   if (hiddenCell(c)) { if (c.key) unload(c); c.msg.textContent = ''; return; } // another camera is shown alone: download nothing
