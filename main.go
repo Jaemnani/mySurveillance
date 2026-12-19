@@ -29,6 +29,7 @@ type App struct {
 	mgr     *Manager
 	motion  *MotionManager
 	ptz     *PTZManager
+	logo    *LogoManager
 	events  *EventStore
 	store   *Storage
 	vod     vodCache
@@ -71,6 +72,7 @@ func (a *App) Update(fn func(*Config) error) error {
 	a.mgr.Apply(next.clone(), a.ffmpeg)
 	a.motion.Apply(next.clone(), a.ffmpeg)
 	a.ptz.Apply(next.clone())
+	a.logo.Apply(next.clone())
 	a.tunnel.Apply(next.Tunnel, next.TunnelToken, next.TunnelHost)
 	return nil
 }
@@ -125,6 +127,7 @@ func runApp(ctx context.Context, dataDir string) error {
 	a.events = newEventStore()
 	a.motion = newMotionManager(a.motionEvent)
 	a.ptz = newPTZManager()
+	a.logo = newLogoManager(a.mgr.Status)
 	cfg, fresh, err := loadConfig(a.cfgPath, dataDir)
 	if err != nil {
 		return err
@@ -177,6 +180,8 @@ func runApp(ctx context.Context, dataDir string) error {
 	a.mgr.Apply(cfg.clone(), a.ffmpeg)
 	a.motion.Apply(cfg.clone(), a.ffmpeg)
 	a.ptz.Apply(cfg.clone())
+	a.logo.Apply(cfg.clone())
+	go a.logo.loop(bg)
 
 	srv := &http.Server{Handler: a.routes(), ReadHeaderTimeout: 15 * time.Second}
 	errc := make(chan error, 1)

@@ -452,7 +452,7 @@ func (m *MotionManager) Apply(cfg Config, ffmpeg string) {
 				if sens == "" {
 					sens = defaultSensitivity
 				}
-				c.PTZ = "" // changing it must not restart the analyzer
+				c.PTZ, c.HideLogo = "", false // changing them must not restart the analyzer
 				want[c.ID] = motionSpec{c, cfg.StorageDir, ffmpeg, sens}
 			}
 		}

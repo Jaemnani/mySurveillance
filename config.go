@@ -40,6 +40,9 @@ type Camera struct {
 	// PTZ is whether the viewer offers to move the camera: empty finds out
 	// by asking the camera (ONVIF), on and off override that.
 	PTZ string `json:"ptz,omitempty"`
+	// HideLogo keeps the brand mark of imou / Dahua cameras off the picture
+	// (see LogoManager). It changes a setting on the camera itself.
+	HideLogo bool `json:"hideLogo,omitempty"`
 }
 
 type Token struct {
