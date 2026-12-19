@@ -37,7 +37,7 @@ USB 카메라가 서비스 모드에서 잡히지 않으면(Windows 카메라 �
 
 RTSP 카메라는 원본 그대로 저장합니다(CPU 사용 거의 없음). 카메라가 H.265라서 폰에서 재생되지 않으면 해당 카메라의 "H.264로 변환"을 켜세요.
 
-카메라 자체에서 바꾼 설정(보조 스트림 GOP·해상도, imou 로고 끄기)과 imou/Dahua 카메라 접속 방법(ONVIF, 37777 DVRIP)은 [docs/camera-settings.md](docs/camera-settings.md)에 적어 두었습니다. 카메라를 초기화하거나 교체한 뒤에 참고하세요.
+imou·Dahua 카메라는 카메라 편집의 "로고 숨기기"를 켜면 영상의 브랜드 로고를 끄고, 카메라가 재부팅한 뒤에도 다시 꺼 둡니다(카메라 자체 설정을 바꿉니다). 카메라 자체에서 바꾼 설정(보조 스트림 GOP·해상도, imou 로고 끄기)과 imou/Dahua 카메라 접속 방법(ONVIF, 37777 DVRIP)은 [docs/camera-settings.md](docs/camera-settings.md)에 적어 두었습니다. 카메라를 초기화하거나 교체한 뒤에 참고하세요.
 
 ### 카메라 자동 검색
 

@@ -1362,6 +1362,9 @@ function renderCams() {
       el('label', {className: 'fit'}, bind(el('input', {type: 'checkbox'}), cam, 'audio', 'check'), ' 소리 포함'));
     if (cam.type === 'rtsp') {
       checks.append(el('label', {className: 'fit'}, bind(el('input', {type: 'checkbox'}), cam, 'transcode', 'check'), ' H.264로 변환 (폰에서 재생이 안 될 때)'));
+      // Changes a setting on the camera itself, over Dahua's port 37777; kept off again after the camera restarts.
+      checks.append(el('label', {className: 'fit', title: '카메라 자체 설정을 바꿉니다. 카메라가 다시 켜지면 자동으로 다시 끕니다.'},
+        bind(el('input', {type: 'checkbox'}), cam, 'hideLogo', 'check'), ' 로고 숨기기 (imou·Dahua)'));
       // Motion detection: changing it restarts only the analyzer, not the recording.
       form.append(el('div', {className: 'row'}, field('움직임 감지 (타임라인에 표시)', bind(el('select', {},
         ...MOTION.map(([v, t]) => el('option', {value: v, textContent: t}))), cam, 'motion')),

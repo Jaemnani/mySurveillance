@@ -78,7 +78,7 @@ func (m *Manager) Apply(cfg Config, ffmpeg string) {
 	if ffmpeg != "" {
 		for _, c := range cfg.Cameras {
 			if c.Enabled {
-				c.Motion, c.PTZ = "", "" // only the motion analyzer and the PTZ control use them: changing them must not restart the recording
+				c.Motion, c.PTZ, c.HideLogo = "", "", false // only the motion analyzer, the PTZ control and LogoManager use them: changing them must not restart the recording
 				want[c.ID] = spec{c, cfg.StorageDir, segmentMinutes * 60, ffmpeg}
 			}
 		}
