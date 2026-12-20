@@ -72,13 +72,18 @@ imou 카메라의 37777 포트는 JSON 헤더를 쓰는 DHIP가 아니라 예전
 | 2026-12-19 | 4대 모두 | 보조 스트림 해상도 | 640×480(4:3) → 640×360(16:9) | ONVIF `SetVideoEncoderConfiguration` (`VideoEncoder001`, `Width`/`Height`만 변경) |
 | 2026-12-20 | 4대 모두 | 보조 스트림 최대 비트레이트 | 512 → 1024 kbps | ONVIF `SetVideoEncoderConfiguration` (`VideoEncoder001`, `BitrateLimit`만 변경) |
 | 2026-12-20 | 4대 모두 | 오른쪽 아래 `imou` 로고 | 켜짐 → 꺼짐 (`VideoWidget[0].CommonOsdEnable` `true` → `false`) | DVRIP `configManager.setConfig`. 이후 mySurveillance의 "로고 숨기기"가 계속 꺼 둠 |
+| 2026-12-20 | 내부1, 내부2 | 보조 스트림 품질 단계 | 4 → 6 (`Encode[0].ExtraFormat[0].Video.Quality`) | DVRIP `configManager.setConfig` (`Encode`, 이 값만 변경) |
+| 2026-12-20 | 입구 | 시간대 | `TimeZone` 13(UTC+8) → 14(UTC+9, 서울). 화면 시계가 1시간 늦던 문제 | DVRIP `configManager.setConfig` (`NTP`, 이 값만 변경) |
 
 ### 보조 스트림 (GOP·해상도)
 
 - 이유: 웹 화면 여러 칸 보기와 움직임 분석은 보조 스트림을 씁니다. GOP가 4초면 실시간 화면이 처음 뜨거나 건너뛸 때 최대 4초를 기다려야 해서 1초로 줄였습니다. 카메라가 16:9 화면을 640×480에 눌러 담아 보내 화면이 찌그러졌기 때문에 640×360으로 바꿨습니다.
 - 보조 스트림이 고를 수 있는 해상도는 4대 모두 640×480, 640×360, 320×240뿐입니다(ONVIF `GetVideoEncoderConfigurationOptions`, 제품 정의 `EncodingResolutionLimit`로 확인). 16:9로는 640×360이 가장 큽니다. 960×540 같은 더 큰 보조 스트림은 이 카메라들로는 만들 수 없습니다. 보조 스트림 비트레이트는 2~2048 kbps(입구는 8192)까지 고를 수 있으며, 2026-12-20에 512에서 1024 kbps로 올렸습니다.
 - 4대 모두 가변 비트레이트(VBR)라 비트레이트는 상한일 뿐입니다. 움직임이 없는 낮 화면은 상한보다 훨씬 적게 씁니다(1024로 올린 직후 10초 측정: 85~420 kbps). 상한을 올리면 움직임이 많거나 밤 적외선 노이즈가 있을 때 화면이 덜 뭉개집니다.
-- 평소 화질은 품질 단계(`Encode` 설정의 `Quality`, 1~6)가 정합니다. 보조 스트림 품질은 입구만 6이고 나머지 3대는 4입니다(37777 `configManager.getConfig {"name": "Encode"}`의 `ExtraFormat[0].Video.Quality`).
+- 평소 화질은 품질 단계(`Encode` 설정의 `Quality`, 1~6)가 정합니다(37777 `configManager.getConfig {"name": "Encode"}`의 `ExtraFormat[0].Video.Quality`). 지금 보조 스트림 품질은 내부1·내부2·입구가 6, 불릿1이 4입니다.
+- 같은 품질 단계라도 모델마다 쓰는 데이터 양이 다릅니다. 2026-12-20 낮에 4대 모두 품질 4·15fps·1024 kbps일 때 한 장면당 데이터가 불릿1(IPC-F22-D)은 약 1,490바이트, 내부1·내부2(IPC-GS7E)는 약 780~850바이트였고, 내부1·내부2 화면이 눈에 띄게 뭉개졌습니다. 그래서 내부1·내부2를 6으로 올렸습니다. `Encode`의 `QualityRange`도 모델마다 다릅니다(불릿1·입구 6, 내부1·내부2 0). 뜻은 확인하지 못했습니다.
+- 내부1·내부2·입구는 시간 표시 글자에 검은 테두리가 있고 불릿1은 없습니다. 테두리의 흰색과 검은색 경계가 압축에서 먼저 깨져 시계가 깨져 보입니다. `VideoWidget` 설정은 4대가 같아서, 테두리를 끄는 설정은 찾지 못했습니다.
+- 초당 장면 수(fps)를 줄여도 VBR에서는 품질 단계가 그대로면 한 장면의 화질은 거의 같습니다. 상한까지 쓰고 있을 때만 도움이 됩니다.
 - 바꾼 뒤에는 mySurveillance 서비스를 다시 시작해야 합니다. 움직임 분석 ffmpeg가 예전 해상도 정보를 계속 붙여 내보내 화면이 늘어나 보입니다.
 - 메인 스트림은 바꾸지 않았습니다. 내부1·내부2의 메인 스트림은 HEVC인데 ONVIF Media1은 H.264로 보고합니다. 그 값 그대로 Media1로 메인 스트림을 쓰면 코덱이 바뀔 수 있으니 Media1로 메인 스트림을 설정하지 마세요.
 
